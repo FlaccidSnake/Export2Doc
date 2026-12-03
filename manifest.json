@@ -2,7 +2,7 @@
     "name": "Export to .docx",
     "package": "docx_export",
     "author": "FlaccidSnake",
-    "homepage": "https://github.com/FlaccidSnake/export2docx/issues",
+    "homepage": "https://github.com/FlaccidSnake/Export2Doc/issues",
     "version": "2.2.0",
     "description": "Tool for creating multiple cards from raw text. Each line of the text will be converted into a card.",
     "min_point_version": 45
