@@ -1,0 +1,11 @@
+{
+    "heading_depth": 4,
+    "card_ordering": "creation",
+    "skip_other_section": false,
+    "merged_default": true,
+    "field_delimiter": "—",
+    "wrap_answer": true,
+    "answer_wrapper": "“”",
+    "remove_line_breaks": false,
+    "saved_notetypes": {}
+}
