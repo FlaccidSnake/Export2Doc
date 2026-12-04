@@ -28,3 +28,5 @@ Defaults and saved note type settings are in Tools > Add-ons > Config.
 - UI is more intuitive and efficient
 - Added output font choices
 - Improved field formatting options
+### v1.2.0
+- Implemented "word bank mode" for cloze cards where the cloze-deleted items can be displayed in a bank after the main text in split mode, as well as or instead of the full paragraph repeated with the blanks filled
