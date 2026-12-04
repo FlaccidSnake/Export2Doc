@@ -4,6 +4,7 @@
     "skip_other_section": false,
     "merged_default": true,
     "field_delimiter": " — ",
+    "bank_delimiter": "; ",
     "remove_line_breaks": false,
     "question_font": "",
     "answer_font": "",

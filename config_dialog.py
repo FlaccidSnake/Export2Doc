@@ -46,6 +46,11 @@ class ConfigDialog(QDialog):
         self.delim.setMaximumWidth(100)
         form.addRow("Default field delimiter", self.delim)
 
+        self.bank_delim = QLineEdit(str(conf.get("bank_delimiter", "; ")))
+        self.bank_delim.setMaximumWidth(100)
+        self.bank_delim.setToolTip("Spaces count. Used between items of an in-line word bank.")
+        form.addRow("Default word bank delimiter", self.bank_delim)
+
         def font_row(label: str, key: str):
             cb = QCheckBox("Custom font")
             combo = QFontComboBox()
@@ -111,6 +116,7 @@ class ConfigDialog(QDialog):
             "skip_other_section": self.skip_other.isChecked(),
             "merged_default": self.merged.isChecked(),
             "field_delimiter": self.delim.text() or " — ",
+            "bank_delimiter": self.bank_delim.text() or "; ",
             "remove_line_breaks": self.nobreak.isChecked(),
             "question_font": self.q_font.currentFont().family() if self.q_font_cb.isChecked() else "",
             "answer_font": self.a_font.currentFont().family() if self.a_font_cb.isChecked() else "",

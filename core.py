@@ -8,6 +8,7 @@ blocks are dicts:
 (a run only carries the formatting keys that are on, plus optional "size" (pt), "color" and "highlight" (RRGGBB), "font" (name);
 "\\n" in text is a line break, "\\t" a tab). Run keys: b i u strike sup sub size color.
 """
+import random
 import re
 from html.parser import HTMLParser
 from typing import Dict, List, Optional, Tuple
@@ -284,6 +285,41 @@ def question_pieces(text: str, tree: List[dict], hidden: int) -> list:
     return out
 
 
+def _plain_range(a: int, b: int, nodes: List[dict], out: list):
+    """Pieces for text[a:b] with any nested cloze wrappers removed (their text is kept)."""
+    pos = a
+    for c in nodes:
+        if c["start"] > pos:
+            out.append(("s", pos, c["start"]))
+        _plain_range(c["content_start"], c["sep"] if c["sep"] is not None else c["end"], c["children"], out)
+        pos = c["close_end"]
+    if pos < b:
+        out.append(("s", pos, b))
+
+
+def bank_pieces(text: str, tree: List[dict], numbered: bool):
+    """Word-bank mode: every top-level cloze becomes a blank ([1: ...] when numbered, else [...]).
+    Returns (question pieces, one list of pieces per blank holding the text that was removed)."""
+    out: list = []
+    items: List[list] = []
+    pos = 0
+    for k, c in enumerate(tree, 1):
+        if c["start"] > pos:
+            out.append(("s", pos, c["start"]))
+        head = f"[{k}: " if numbered else "["
+        if c["sep"] is not None and c["end"] > c["sep"] + 2:
+            out.extend([("l", head, c["start"]), ("s", c["sep"] + 2, c["end"]), ("l", "]", c["start"])])
+        else:
+            out.append(("l", head + "...]", c["start"]))
+        item: list = []
+        _plain_range(c["content_start"], c["sep"] if c["sep"] is not None else c["end"], c["children"], item)
+        items.append(item)
+        pos = c["close_end"]
+    if pos < len(text):
+        out.append(("s", pos, len(text)))
+    return out, items
+
+
 def _slice_runs(runs: List[Run], a: int, b: int) -> List[Run]:
     out, pos = [], 0
     for t, f in runs:
@@ -317,30 +353,105 @@ def _apply_pieces(runs: List[Run], pieces: list) -> List[Run]:
 
 # --- per-note paragraphs ---
 
-def _cloze_paragraphs(note, card, s, stats) -> List[List[Run]]:
-    rb, dd = s["remove_line_breaks"], s["delimiter"]
-    main, md, mf = _part(note, card["question"][0], card, rb, dd)
-    if not _plain(main).strip():
-        stats["placeholders"] += 1
-        main, md, mf = _lit("QUESTION"), dd, NOFLAGS
-    extras, _d, _f = _join([_part(note, f, card, rb, dd) for f in card["answer"]])
-    answer = _with_font(main + ([(md, mf)] + extras if extras and md else extras), s.get("answer_font", ""))
-    text = _plain(main)
-    tree = find_clozes(text)
-    nums = cloze_numbers(tree)
-    if s["cloze_mode"] == "merged" or not nums:
-        return [answer]
-    paras: List[List[Run]] = []
-    for n in nums:
-        paras.append(_with_font(_apply_pieces(main, question_pieces(text, tree, n)), s.get("question_font", "")))
+def _bank_paragraphs(front_builder, main, text, tree, answer, bank, s) -> List[List[Run]]:
+    """Front with numbered (or plain) blanks, then the bank in place of the back, then optionally the full back."""
+    shuffle, inline = bool(bank.get("shuffle")), bank.get("layout") == "inline"
+    q_pieces, item_pieces = bank_pieces(text, tree, numbered=not shuffle)
+    question = front_builder(_apply_pieces(main, q_pieces))
+    items = [_trim(_apply_pieces(main, p)) for p in item_pieces]
+    order = list(range(len(items)))
+    if shuffle:
+        rng = random.Random()
+        for _ in range(10):  # make sure the shuffled order really differs from the original
+            rng.shuffle(order)
+            if order != sorted(order):
+                break
+
+    def entry(pos: int, idx: int) -> List[Run]:
+        if not shuffle:
+            return [(f"{pos + 1}. ", NOFLAGS)] + items[idx]  # numbers match the blanks
+        return ([] if inline else [("• ", NOFLAGS)]) + items[idx]
+
+    bold = frozenset({"b"})
+    runs: List[Run] = []
+    if inline or s["remove_line_breaks"]:
+        runs.append(("Bank: ", bold))
+        joiner = (bank.get("delim") or "; ") if inline else " "
+        for pos, idx in enumerate(order):
+            if pos:
+                runs.append((joiner, NOFLAGS))
+            runs += entry(pos, idx)
+    else:
+        runs.append(("Bank:", bold))
+        for pos, idx in enumerate(order):
+            runs.append(("\n", NOFLAGS))
+            runs += entry(pos, idx)
+    paras = [question, _with_font(runs, s.get("answer_font", ""))]
+    if bank.get("full"):
         paras.append(answer)
     return paras
 
 
-def _basic_paragraphs(note, card, s, stats) -> List[List[Run]]:
+def _cloze_paragraphs(note, card, s, stats, nts) -> List[List[Run]]:
     rb, dd = s["remove_line_breaks"], s["delimiter"]
-    q, qd, qf = _join([_part(note, f, card, rb, dd) for f in card["question"]])
-    a, _d, _f = _join([_part(note, f, card, rb, dd) for f in card["answer"]])
+    front_fields = card.get("front") if "front" in card else card.get("question", [])
+    back_fields = card.get("back") if "back" in card else card.get("answer", [])
+    cloze_field = nts.get("locked_field") or (front_fields[0] if front_fields else None)
+
+    main, md, mf = _part(note, cloze_field, card, rb, dd)
+    if not _plain(main).strip():
+        stats["placeholders"] += 1
+        main, md, mf = _lit("QUESTION"), dd, NOFLAGS
+
+    back_parts = [(main, md, mf) if f == cloze_field else _part(note, f, card, rb, dd) for f in back_fields]
+    back_runs, _d, _f = _join(back_parts)
+    if not back_runs:
+        stats["placeholders"] += 1
+        back_runs = _lit("ANSWER")
+    answer = _with_font(back_runs, s.get("answer_font", ""))
+
+    text = _plain(main)
+    tree = find_clozes(text)
+    nums = cloze_numbers(tree)
+    if nts.get("mode", "merged") == "merged" or not nums:
+        seen = set()
+        merged_fields = []
+        for f in front_fields + back_fields:
+            if f not in seen:
+                seen.add(f)
+                merged_fields.append(f)
+        order = card.get("order") or merged_fields
+        ordered_merged = [f for f in order if f in seen] + [f for f in merged_fields if f not in order]
+        merged_parts = [(main, md, mf) if f == cloze_field else _part(note, f, card, rb, dd)
+                        for f in ordered_merged]
+        merged_runs, _d, _f = _join(merged_parts)
+        return [_with_font(merged_runs or back_runs, s.get("answer_font", ""))]
+
+    def build_front(cloze_runs: List[Run]) -> List[Run]:
+        front_parts = [(cloze_runs, md, mf) if f == cloze_field else _part(note, f, card, rb, dd)
+                       for f in front_fields]
+        joined, _d, _f = _join(front_parts)
+        if not joined:
+            stats["placeholders"] += 1
+            joined = _lit("QUESTION")
+        return _with_font(joined, s.get("question_font", ""))
+
+    bank = nts.get("bank") or {}
+    if bank.get("on") and len(tree) >= 2:  # a bank of one item would just give the answer away
+        return _bank_paragraphs(build_front, main, text, tree, answer, bank, s)
+    paras: List[List[Run]] = []
+    for n in nums:
+        paras.append(build_front(_apply_pieces(main, question_pieces(text, tree, n))))
+        paras.append(answer)
+    return paras
+
+
+def _basic_paragraphs(note, card, s, stats, mode) -> List[List[Run]]:
+    rb, dd = s["remove_line_breaks"], s["delimiter"]
+    front_fields = card.get("front") if "front" in card else card.get("question", [])
+    back_fields = card.get("back") if "back" in card else card.get("answer", [])
+    q, qd, qf = _join([_part(note, f, card, rb, dd) for f in front_fields])
+    a, _d, _f = _join([_part(note, f, card, rb, dd) for f in back_fields])
     if not q:
         stats["placeholders"] += 1
         q, qd, qf = _lit("QUESTION"), dd, NOFLAGS
@@ -348,7 +459,7 @@ def _basic_paragraphs(note, card, s, stats) -> List[List[Run]]:
         stats["placeholders"] += 1
         a = _lit("ANSWER")
     qfont, afont = s.get("question_font", ""), s.get("answer_font", "")
-    if s["basic_mode"] == "split":
+    if mode == "split":
         return [_with_font(q, qfont), _with_font(a, afont)]
     return [_with_font(q + ([(qd, qf)] if qd else []), qfont) + _with_font(a, afont)]
 
@@ -397,11 +508,11 @@ def build_document(notes: List[dict], settings: dict) -> Tuple[List[dict], dict]
             return None
         paras: List[List[Run]] = []
         if nts["is_cloze"]:
-            paras = _cloze_paragraphs(note, nts["cards"][0], settings, stats)
+            paras = _cloze_paragraphs(note, nts["cards"][0], settings, stats, nts)
         else:
             for card in nts["cards"]:
                 if card["export"] and (not note["card_ords"] or card["ord"] in note["card_ords"]):
-                    paras += _basic_paragraphs(note, card, settings, stats)
+                    paras += _basic_paragraphs(note, card, settings, stats, nts.get("mode", "merged"))
         if not paras:
             return None
         return {"id": note["id"], "paras": paras, "key": _natural(_plain(paras[0]))}

@@ -27,6 +27,7 @@ DEFAULT_CONFIG = {
     "skip_other_section": False,
     "merged_default": True,
     "field_delimiter": " — ",
+    "bank_delimiter": "; ",
     "remove_line_breaks": False,
     "question_font": "",
     "answer_font": "",
@@ -137,27 +138,54 @@ def _resolve_fmt(card: "CardState") -> dict:
     return out
 
 
+NT_KEY = "__nt__"  # note-type level entry inside a saved note type
+BANK_DEFAULT = {"on": False, "layout": "list", "shuffle": False, "full": False, "delim": ""}
+
+
+def _default_mode() -> str:
+    return "merged" if get_config().get("merged_default", True) else "split"
+
+
+def _cloze_field(qfmt: str, fields: List[str]) -> Optional[str]:
+    """The field used with the cloze filter, e.g. {{cloze:Text}} (not just the first field on the template)."""
+    for m in _FIELD_REF.finditer(qfmt):
+        parts = [p.strip() for p in m.group(1).split(":")]
+        if "cloze" in parts[:-1] and parts[-1] in fields:
+            return parts[-1]
+    return _default_question(qfmt, fields)
+
+
 class CardState:
-    def __init__(self, ord_: int, name: str, default_q: Optional[str], fields: List[str]):
+    def __init__(self, ord_: int, name: str, default_q: Optional[str], fields: List[str], is_cloze: bool = False):
         self.ord = ord_
         self.name = name
         self.fields = fields
         self.default_q = default_q
+        self.is_cloze = is_cloze
         self.export = True
         self.reset()
 
-    def default_set(self) -> set:
-        return {self.default_q} if self.default_q else set()
+    def default_front(self) -> set:
+        if self.default_q:
+            return {self.default_q}
+        return {self.fields[0]} if self.fields else set()
+
+    def default_back(self) -> set:
+        if self.is_cloze:
+            return set(self.fields)
+        return set(self.fields) - self.default_front()
 
     def reset(self):
         self.ignored = set()
-        self.order = list(self.fields)  # output order of all fields
-        self.qset = self.default_set()  # fields that make up the question
+        self.order = list(self.fields)     # output order of all fields
+        self.fset = self.default_front()   # fields shown on the front paragraph
+        self.bset = self.default_back()    # fields shown on the back paragraph
         self.fmt = {}  # field -> {wrap, delim, size, color, hl, b, i, u, strike}
 
     def is_default(self) -> bool:
         return (self.export and not self.ignored and self.order == self.fields
-                and self.qset == self.default_set() and not self.fmt)
+                and self.fset == self.default_front() and self.bset == self.default_back()
+                and not self.fmt)
 
 
 class NTState:
@@ -168,13 +196,24 @@ class NTState:
         self.is_cloze = nt.get("type") == MODEL_CLOZE
         self.fields = [f["name"] for f in nt["flds"]]
         self.cards = [
-            CardState(t["ord"], t["name"], _default_question(t["qfmt"], self.fields), self.fields)
+            CardState(
+                t["ord"],
+                t["name"],
+                (_cloze_field if self.is_cloze else _default_question)(t["qfmt"], self.fields),
+                self.fields,
+                is_cloze=self.is_cloze,
+            )
             for t in nt["tmpls"]
         ]
         self.current = 0  # index of the card shown in the dropdown
         self.expanded = False
-        # for cloze types this field holds the cloze text and cannot be ignored
+        self.mode = _default_mode()  # merged / split
+        self.bank = dict(BANK_DEFAULT)  # word-bank options (cloze types)
+        # for cloze types this field holds the cloze text and cannot be ignored or removed from Front
         self.locked_field = (self.cards[0].default_q or self.fields[0]) if self.is_cloze else None
+        if self.locked_field:
+            for c in self.cards:
+                c.fset.add(self.locked_field)
 
     @property
     def multi_card(self) -> bool:
@@ -184,14 +223,17 @@ class NTState:
         return self.cards[self.current]
 
     def split(self, card: CardState):
-        """(question_fields, answer_fields) in output order, ignored fields removed."""
+        """(front_fields, back_fields) in output order, ignored fields removed."""
         avail = [f for f in card.order if f not in card.ignored]
-        if self.is_cloze:
-            return [self.locked_field], [f for f in avail if f != self.locked_field]
-        q = [f for f in avail if f in card.qset]
-        if not q and avail:
-            q = [avail[0]]
-        return q, [f for f in avail if f not in q]
+        front = [f for f in avail if f in card.fset]
+        back = [f for f in avail if f in card.bset]
+        if self.is_cloze and self.locked_field and self.locked_field not in front:
+            front = [self.locked_field] + front
+        if not front and avail:
+            front = [avail[0]]
+        if not back and avail:
+            back = [avail[-1]]
+        return front, back
 
     def toggle_ignore(self, field: str):
         if field == self.locked_field:
@@ -218,6 +260,8 @@ class NTState:
 
     def reset_card(self):
         self.shown_card().reset()
+        if self.locked_field:
+            self.shown_card().fset.add(self.locked_field)
 
     def apply_to_all(self) -> int:
         """Copy the shown card's field settings to every other exported card. Returns how many changed."""
@@ -228,7 +272,8 @@ class NTState:
                 continue
             c.ignored = set(src.ignored)
             c.order = list(src.order)
-            c.qset = set(src.qset)
+            c.fset = set(src.fset)
+            c.bset = set(src.bset)
             c.fmt = {k: dict(v) for k, v in src.fmt.items()}
             n += 1
         return n
@@ -246,15 +291,37 @@ class NTState:
                 d["ignored"] = sorted(c.ignored)
             if c.order != self.fields:
                 d["order"] = list(c.order)
-            if c.qset != c.default_set():
-                d["question"] = [f for f in c.order if f in c.qset]
+            if c.fset != c.default_front():
+                d["front"] = [f for f in c.order if f in c.fset]
+            if c.bset != c.default_back():
+                d["back"] = [f for f in c.order if f in c.bset]
             if c.fmt:
                 d["fmt"] = {k: dict(v) for k, v in c.fmt.items()}
             out[c.name] = d
+        nt = {}
+        if self.mode != _default_mode():
+            nt["mode"] = self.mode
+        bank = {k: v for k, v in self.bank.items() if v != BANK_DEFAULT[k]}
+        if bank:
+            nt["bank"] = bank
+        if nt:
+            out[NT_KEY] = nt
         return out
 
     def apply_saved(self, saved: dict):
         by_name = {c.name: c for c in self.cards}
+        nt = saved.get(NT_KEY)
+        if isinstance(nt, dict):
+            if nt.get("mode") in ("merged", "split"):
+                self.mode = nt["mode"]
+            if isinstance(nt.get("bank"), dict):
+                for k, v in nt["bank"].items():
+                    if k in ("on", "shuffle", "full") and isinstance(v, bool):
+                        self.bank[k] = v
+                    elif k == "layout" and v in ("list", "inline"):
+                        self.bank[k] = v
+                    elif k == "delim" and isinstance(v, str):
+                        self.bank[k] = v
         for name, d in saved.items():
             c = by_name.get(name)
             if c is None or not isinstance(d, dict):
@@ -265,8 +332,16 @@ class NTState:
             if "order" in d:
                 order = list(dict.fromkeys(f for f in d["order"] if f in self.fields))
                 c.order = order + [f for f in self.fields if f not in order]
-            if "question" in d:
-                c.qset = {f for f in d["question"] if f in self.fields}
+            if "front" in d:
+                c.fset = {f for f in d["front"] if f in self.fields}
+            elif "question" in d:  # backward compatibility with earlier saved configs
+                c.fset = {f for f in d["question"] if f in self.fields}
+                if "back" not in d and not self.is_cloze:
+                    c.bset = set(self.fields) - c.fset
+            if "back" in d:
+                c.bset = {f for f in d["back"] if f in self.fields}
+            if self.locked_field:
+                c.fset.add(self.locked_field)
             if isinstance(d.get("fmt"), dict):
                 cleaned = {f: _clean_fmt(v) for f, v in d["fmt"].items() if f in self.fields}
                 c.fmt = {f: v for f, v in cleaned.items() if v}
@@ -701,7 +776,7 @@ class FormatDialog(QDialog):
 
 
 class LetterBox(QToolButton):
-    """Box that shows its letter (Q or A) when checked. The panel owns the state, so clicks never toggle it."""
+    """Box that shows its letter (F or B) when checked. The panel owns the state, so clicks never toggle it."""
 
     def __init__(self, letter: str, color: str):
         super().__init__()
@@ -730,9 +805,9 @@ class LetterBox(QToolButton):
 
 
 class FieldRow(QFrame):
-    """handle | skip (✕) | Q | A | field | wrapper | delimiter | format"""
+    """handle | skip (✕) | F | B | field | wrapper | delimiter | format"""
 
-    def __init__(self, panel, field: str, card: CardState, locked: bool, cloze: bool, is_q: bool):
+    def __init__(self, panel, field: str, card: CardState, locked: bool, cloze: bool, is_f: bool, is_b: bool):
         super().__init__()
         self.setObjectName("fieldrow")
         self.ignored = field in card.ignored
@@ -758,16 +833,31 @@ class FieldRow(QFrame):
         qconnect(self.x_btn.clicked, lambda: panel._on_x(field))
         lay.addWidget(self.x_btn)
 
-        self.q_box = LetterBox("Q", "#4a9eff")
-        self.a_box = LetterBox("A", "#2ea043")
-        self.q_box.setChecked(is_q and not self.ignored)
-        self.a_box.setChecked((not is_q) and not self.ignored)
-        self.q_box.setToolTip("Part of the question")
-        self.a_box.setToolTip("Part of the answer")
-        for box in (self.q_box, self.a_box):
-            box.setEnabled(not cloze and not self.ignored)
-            qconnect(box.clicked, lambda: panel._on_qa(field))
-            lay.addWidget(box)
+        self.f_box = LetterBox("F", "#4a9eff")
+        self.b_box = LetterBox("B", "#2ea043")
+        self.f_box.setChecked(is_f and not self.ignored)
+        self.b_box.setChecked(is_b and not self.ignored)
+        if locked:
+            self.f_box.setToolTip(_tip(
+                "Selected on both Front and Back by default because the cloze field provides the blanked "
+                "prompt on the front and the revealed text on the back. Front is always enabled for the cloze field."
+            ))
+            self.b_box.setToolTip(_tip(
+                "Selected on both Front and Back by default because the cloze field provides the blanked "
+                "prompt on the front and the revealed text on the back. Untick Back if you don't want the "
+                "cloze text repeated on the back."
+            ))
+            self.f_box.setEnabled(False)
+            self.b_box.setEnabled(not self.ignored)
+        else:
+            self.f_box.setToolTip("Show this field on the front paragraph")
+            self.b_box.setToolTip("Show this field on the back paragraph")
+            self.f_box.setEnabled(not self.ignored)
+            self.b_box.setEnabled(not self.ignored)
+        qconnect(self.f_box.clicked, lambda: panel._on_fb(field, "f"))
+        qconnect(self.b_box.clicked, lambda: panel._on_fb(field, "b"))
+        lay.addWidget(self.f_box)
+        lay.addWidget(self.b_box)
 
         self.name = QLabel(field)
         lay.addWidget(self.name, 1)
@@ -945,8 +1035,8 @@ class NTPanel(QWidget):
 
         col("", COL_W["handle"])
         col("Skip", COL_W["x"], "Click ✕ to leave a field out. The row turns red on hover, then grey and struck through.")
-        col("Q", COL_W["q"], "Click to make the field part of the question.")
-        col("A", COL_W["a"], "Click to make the field part of the answer.")
+        col("F", COL_W["q"], "Click to include the field on the front paragraph.")
+        col("B", COL_W["a"], "Click to include the field on the back paragraph.")
         col("Field")
         col("Wrapper", COL_W["wrap"])
         col("Delim.", COL_W["delim"], "Text placed after the field, before the next one.")
@@ -971,7 +1061,6 @@ class NTPanel(QWidget):
             l.setTextFormat(Qt.TextFormat.RichText)
             pv.addWidget(l)
         body.addWidget(self.preview)
-        self.preview.setVisible(not state.is_cloze)
 
         srow = QHBoxLayout()
         self.save_btn = QPushButton("Save for this note type")
@@ -1011,9 +1100,9 @@ class NTPanel(QWidget):
             if w is not None:
                 w.setParent(None)
                 w.deleteLater()
-        q, _a = s.split(card)
+        front, back = s.split(card)
         for f in card.order:
-            lay.addWidget(FieldRow(self, f, card, f == s.locked_field, s.is_cloze, f in q))
+            lay.addWidget(FieldRow(self, f, card, f == s.locked_field, s.is_cloze, f in front, f in back))
         self._update_preview()
 
     def _delim(self, card: CardState, f: str) -> str:
@@ -1035,14 +1124,12 @@ class NTPanel(QWidget):
         return out
 
     def _update_preview(self):
-        if self.s.is_cloze:
-            return
         card = self.s.shown_card()
-        q, a = self.s.split(card)
-        self.prev_q.setText("<b style='color:#4a9eff'>QUESTION</b>&nbsp;&nbsp;"
-                            + (self._group_html(card, q) or "<i>QUESTION</i>"))
-        self.prev_a.setText("<b style='color:#2ea043'>ANSWER</b>&nbsp;&nbsp;&nbsp;&nbsp;"
-                            + (self._group_html(card, a) or "<i>ANSWER</i>"))
+        front, back = self.s.split(card)
+        self.prev_q.setText(f"<b style='color:#4a9eff'>FRONT</b>&nbsp;&nbsp;"
+                            + (self._group_html(card, front) or "<i>FRONT</i>"))
+        self.prev_a.setText(f"<b style='color:#2ea043'>BACK</b>&nbsp;&nbsp;&nbsp;&nbsp;"
+                            + (self._group_html(card, back) or "<i>BACK</i>"))
 
     # -- handlers
     def _toggle(self):
@@ -1062,17 +1149,34 @@ class NTPanel(QWidget):
         self.s.toggle_ignore(field)
         self.refresh()
 
-    def _on_qa(self, field: str):
-        """Clicking either the Q or the A box flips the field to the other side."""
+    def _on_fb(self, field: str, side: str):
+        """Toggle whether `field` appears on the front ('f') or back ('b') paragraph."""
+        if side == "f" and field == self.s.locked_field:
+            return
         card = self.s.shown_card()
-        q, _a = self.s.split(card)
-        if field in q:
-            if len(q) == 1:
-                tooltip("At least one question field is required.")
-                return
-            card.qset = (set(q) - {field}) | (card.qset & card.ignored)
+        front, back = self.s.split(card)
+        if side == "f":
+            if field in front:
+                if field not in back:
+                    tooltip("Tick Back first, or click ✕ to skip this field.")
+                    return
+                if len(front) == 1:
+                    tooltip("At least one Front field is required.")
+                    return
+                card.fset.discard(field)
+            else:
+                card.fset.add(field)
         else:
-            card.qset = set(q) | {field} | (card.qset & card.ignored)
+            if field in back:
+                if field not in front:
+                    tooltip("Tick Front first, or click ✕ to skip this field.")
+                    return
+                if len(back) == 1:
+                    tooltip("At least one Back field is required.")
+                    return
+                card.bset.discard(field)
+            else:
+                card.bset.add(field)
         self.refresh()
 
     def _on_wrap(self, field: str, key: str):
@@ -1122,12 +1226,113 @@ class NTPanel(QWidget):
         self.refresh()
 
 
+class FormatGroup(QGroupBox):
+    """Merged/split choice for one note type, plus word-bank options for cloze types."""
+    changed = pyqtSignal()
+
+    def __init__(self, st: NTState, conf: dict, bank_stats=None):
+        super().__init__(f"{st.name}  ({'cloze' if st.is_cloze else 'basic'})")
+        self.s = st
+        self.bank_stats = bank_stats  # (notes with 2+ clozes, notes of this type)
+        v = QVBoxLayout(self)
+        if st.is_cloze:
+            merged_txt = "Merged: one paragraph per note, full text with {{c1::…}} wrappers"
+            split_txt = "Split: a front paragraph (cloze hidden as [...] or [hint]), then a back paragraph"
+        else:
+            merged_txt = "Merged: Front<delimiter>Back in one paragraph"
+            split_txt = "Split: front and back on separate paragraphs"
+        self.merged_rb = QRadioButton(merged_txt)
+        self.split_rb = QRadioButton(split_txt)
+        (self.split_rb if st.mode == "split" else self.merged_rb).setChecked(True)
+        v.addWidget(self.merged_rb)
+        v.addWidget(self.split_rb)
+        if st.is_cloze:
+            self.bank_cb = QCheckBox("Word bank")
+            self.bank_cb.setToolTip(_tip(
+                "Hides every cloze at once (numbered in order unless shuffled) and puts the removed text in a "
+                "bank under the front paragraph, in place of the back paragraph. Notes with a single cloze "
+                "are exported normally."))
+            self.bank_cb.setChecked(st.bank["on"])
+            self.bank_wrap = QWidget()  # indented under the Split option
+            bw = QVBoxLayout(self.bank_wrap)
+            bw.setContentsMargins(22, 0, 0, 0)
+            bw.addWidget(self.bank_cb)
+            self.bank_box = QWidget()
+            bl = QVBoxLayout(self.bank_box)
+            bl.setContentsMargins(22, 0, 0, 0)
+            lrow = QHBoxLayout()
+            lrow.addWidget(QLabel("Bank layout:"))
+            self.layout_combo = QComboBox()
+            self.layout_combo.addItem("List (one item per line)", "list")
+            self.layout_combo.addItem("In-line list", "inline")
+            self.layout_combo.setCurrentIndex(max(0, self.layout_combo.findData(st.bank["layout"])))
+            lrow.addWidget(self.layout_combo)
+            self.delim_label = QLabel("Delimiter:")
+            lrow.addWidget(self.delim_label)
+            self.delim_edit = QLineEdit(st.bank["delim"])
+            self.delim_edit.setPlaceholderText(_show_escaped(conf["bank_delimiter"]))
+            self.delim_edit.setFixedWidth(70)
+            self.delim_edit.setToolTip("Text between items in an in-line bank. Blank uses the default "
+                                       "from the add-on config.")
+            lrow.addWidget(self.delim_edit)
+            lrow.addStretch()
+            bl.addLayout(lrow)
+            self.shuffle_cb = QCheckBox("Shuffle the bank (blanks are then not numbered)")
+            self.shuffle_cb.setChecked(st.bank["shuffle"])
+            self.full_cb = QCheckBox("Include the full answer")
+            self.full_cb.setChecked(st.bank["full"])
+            bl.addWidget(self.shuffle_cb)
+            bl.addWidget(self.full_cb)
+            self.bank_info = _hint("")
+            bl.addWidget(self.bank_info)
+            bw.addWidget(self.bank_box)
+            v.addWidget(self.bank_wrap)
+            for sig in (self.bank_cb.toggled, self.shuffle_cb.toggled, self.full_cb.toggled):
+                qconnect(sig, lambda _c: self._on_bank())
+            qconnect(self.layout_combo.currentIndexChanged, lambda _i: self._on_bank())
+            qconnect(self.delim_edit.textEdited, lambda _t: self._on_bank())
+        qconnect(self.merged_rb.toggled, lambda _c: self._on_mode())
+        self._sync()
+
+    def set_mode(self, mode: str):
+        (self.split_rb if mode == "split" else self.merged_rb).setChecked(True)
+
+    def _on_mode(self):
+        self.s.mode = "split" if self.split_rb.isChecked() else "merged"
+        self._sync()
+        self.changed.emit()
+
+    def _on_bank(self):
+        b = self.s.bank
+        b["on"] = self.bank_cb.isChecked()
+        b["layout"] = self.layout_combo.currentData()
+        b["shuffle"] = self.shuffle_cb.isChecked()
+        b["full"] = self.full_cb.isChecked()
+        b["delim"] = self.delim_edit.text()
+        self._sync()
+        self.changed.emit()
+
+    def _sync(self):
+        if not self.s.is_cloze:
+            return
+        split = self.s.mode == "split"
+        self.bank_wrap.setVisible(split)
+        self.bank_box.setVisible(split and self.s.bank["on"])
+        multi, total = self.bank_stats or (0, 0)
+        self.bank_info.setVisible(multi < total)
+        self.bank_info.setText(f"{multi} of {total} selected notes have two or more clozes. The others "
+                               "are exported as normal split (one blank, then the back paragraph).")
+        is_inline = self.s.bank["layout"] == "inline"
+        self.delim_label.setVisible(is_inline)
+        self.delim_edit.setVisible(is_inline)
+
+
 # --- MAIN DIALOG ---
 
 PAGE_ORG, PAGE_FIELDS, PAGE_FORMAT = range(3)
 PAGE_TITLES = {
     PAGE_ORG: "Organisation",
-    PAGE_FIELDS: "Fields, question and answer",
+    PAGE_FIELDS: "Fields, front and back",
     PAGE_FORMAT: "Format",
 }
 
@@ -1267,7 +1472,6 @@ class ExportDialog(QDialog):
             "a heading called \"Other\". Tick this to leave them out of the export instead."))
         lay.addWidget(self.skip_other_cb)
 
-
         lay.addSpacing(10)
         drow = QHBoxLayout()
         drow.addWidget(QLabel("Heading depth:"))
@@ -1297,8 +1501,6 @@ class ExportDialog(QDialog):
         self.order_combo.setToolTip(order_tip)
         orow.itemAt(0).widget().setToolTip(order_tip)
 
-
-
         if self.io_excluded:
             warn = QLabel(f"{self.io_excluded} Image Occlusion note(s) in the selection can't be exported and are excluded.")
             warn.setWordWrap(True)
@@ -1325,28 +1527,21 @@ class ExportDialog(QDialog):
     def _build_format_page(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
-        merged = bool(self.conf["merged_default"])
-
-        if self.has_cloze:
-            box = QGroupBox("Cloze notes")
-            v = QVBoxLayout(box)
-            self.cloze_merged = QRadioButton("Merged: one paragraph per note, full text with {{c1::…}} wrappers")
-            self.cloze_split = QRadioButton("Split: a question paragraph (cloze hidden as [...] or [hint]), "
-                                            "then an answer paragraph with the wrappers")
-            (self.cloze_merged if merged else self.cloze_split).setChecked(True)
-            v.addWidget(self.cloze_merged)
-            v.addWidget(self.cloze_split)
-            lay.addWidget(box)
-
-        if self.has_basic:
-            box = QGroupBox("Basic-type notes")
-            v = QVBoxLayout(box)
-            self.basic_merged = QRadioButton("Merged: Question<delimiter>Answer in one paragraph")
-            self.basic_split = QRadioButton("Split: question and answer on separate paragraphs")
-            (self.basic_merged if merged else self.basic_split).setChecked(True)
-            v.addWidget(self.basic_merged)
-            v.addWidget(self.basic_split)
-            lay.addWidget(box)
+        self.format_groups = []
+        if len(self.states) > 1:
+            quick = QHBoxLayout()
+            quick.addWidget(QLabel("Set all note types:"))
+            for label, mode in (("Merged", "merged"), ("Split", "split")):
+                b = QPushButton(label)
+                qconnect(b.clicked, lambda _c=False, m=mode: [g.set_mode(m) for g in self.format_groups])
+                quick.addWidget(b)
+            quick.addStretch()
+            lay.addLayout(quick)
+        for ntid in sorted(self.states, key=lambda i: -self.counts[i]):
+            g = FormatGroup(self.states[ntid], self.conf, self._bank_stats(ntid))
+            qconnect(g.changed, self._update_example)
+            self.format_groups.append(g)
+            lay.addWidget(g)
 
         box = QGroupBox("General")
         v = QVBoxLayout(box)
@@ -1363,10 +1558,25 @@ class ExportDialog(QDialog):
         self.example_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         ev.addWidget(self.example_label)
         lay.addWidget(ex)
-        for rb in [getattr(self, n) for n in ("cloze_merged", "basic_merged") if hasattr(self, n)] + [self.nobreak_cb]:
-            qconnect(rb.toggled, lambda _c: self._update_example())
+        qconnect(self.nobreak_cb.toggled, lambda _c: self._update_example())
         lay.addStretch()
         return _scrolled(w)
+
+    def _bank_stats(self, ntid: int):
+        """How many selected notes of a cloze type have two or more clozes (the minimum for a word bank)."""
+        st = self.states[ntid]
+        if not st.is_cloze:
+            return None
+        from . import core
+        multi = total = 0
+        for n in self.notes:
+            if n["ntid"] != ntid:
+                continue
+            total += 1
+            runs = core.html_to_runs(n["fields"].get(st.locked_field, ""))
+            if len(core.find_clozes("".join(t for t, _ in runs))) >= 2:
+                multi += 1
+        return multi, total
 
     def _update_example(self):
         """Run the real export on the first note of each type and show the resulting paragraphs."""
@@ -1441,22 +1651,21 @@ class ExportDialog(QDialog):
 
     # -- export
     def _build_settings(self) -> dict:
-        mode_cloze = "merged"
-        mode_basic = "merged"
-        if self.has_cloze and self.cloze_split.isChecked():
-            mode_cloze = "split"
-        if self.has_basic:
-            if self.basic_split.isChecked():
-                mode_basic = "split"
         delimiter = _unescape(self.conf["field_delimiter"] or " — ")
         notetypes = {}
         for ntid, st in self.states.items():
             notetypes[ntid] = {
                 "name": st.name,
                 "is_cloze": st.is_cloze,
+                "locked_field": st.locked_field,
                 "fields": list(st.fields),
-                "cards": [dict(zip(("question", "answer"), st.split(c)),
+                "mode": st.mode,
+                "bank": {"on": bool(st.is_cloze and st.mode == "split" and st.bank["on"]),
+                         "layout": st.bank["layout"], "shuffle": st.bank["shuffle"], "full": st.bank["full"],
+                         "delim": _unescape(st.bank["delim"] or self.conf["bank_delimiter"] or "; ")},
+                "cards": [dict(zip(("front", "back"), st.split(c)),
                                ord=c.ord, name=c.name, export=c.export,
+                               order=[f for f in c.order if f not in c.ignored],
                                ignored=sorted(c.ignored), fmt=_resolve_fmt(c)) for c in st.cards],
             }
         return {
@@ -1464,8 +1673,6 @@ class ExportDialog(QDialog):
             "heading_depth": self.depth_spin.value(),
             "ordering": self.order_combo.currentData(),
             "skip_other": self.skip_other_cb.isChecked(),
-            "cloze_mode": mode_cloze,
-            "basic_mode": mode_basic,
             "delimiter": delimiter,
             "remove_line_breaks": self.nobreak_cb.isChecked(),
             "question_font": (self.conf.get("question_font") or "").strip(),
@@ -1508,7 +1715,7 @@ class ExportDialog(QDialog):
         lines.append(
             "<br><i>Tip:</i> to re-import these notes, use the <b>Mass Add</b> add-on: copy the paragraphs "
             "from the document and paste them into its box, with the same field delimiter set there. "
-            "Merged mode re-imports best; split mode puts questions and answers on separate lines."
+            "Merged mode re-imports best; split mode puts front and back on separate lines."
         )
         box = QMessageBox(self)
         box.setWindowTitle("Export complete")
