@@ -28,41 +28,65 @@ _DOC_RELS = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 
 _NS = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
 
-_HEADING_SIZES = [32, 28, 26, 24, 22, 22, 22, 22, 22]  # half-points
+# Title, Heading 1 ... Heading 9, in half-points
+_SIZES = [40, 32, 28, 26, 24, 22, 22, 22, 22, 22]
+
+SUGGESTED_FONTS = {"heading_font": "Cambria", "body_font": "Calibri", "body_size": 10}
 
 
-def _styles_xml() -> str:
-    heads = []
-    for lvl in range(1, 10):
-        heads.append(
-            f'<w:style w:type="paragraph" w:styleId="Heading{lvl}">'
-            f'<w:name w:val="heading {lvl}"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/>'
-            f'<w:uiPriority w:val="9"/><w:qFormat/>'
-            f'<w:pPr><w:keepNext/><w:keepLines/><w:spacing w:before="240" w:after="80"/>'
-            f'<w:outlineLvl w:val="{lvl - 1}"/></w:pPr>'
-            f'<w:rPr><w:b/><w:sz w:val="{_HEADING_SIZES[lvl - 1]}"/></w:rPr></w:style>'
+def _font(name: str) -> str:
+    return f'<w:rFonts w:ascii="{escape(name, {chr(34): "&quot;"})}" w:hAnsi="{escape(name, {chr(34): "&quot;"})}" ' \
+           f'w:cs="{escape(name, {chr(34): "&quot;"})}" w:eastAsia="{escape(name, {chr(34): "&quot;"})}"/>'
+
+
+def _styles_xml(fonts: dict) -> str:
+    """fonts: heading_font / body_font (names) and body_size (pt). Any of them None = left out of the file
+    so Word chooses. Headings are always bold."""
+    hf, bf, bs = fonts.get("heading_font"), fonts.get("body_font"), fonts.get("body_size")
+    sizes = [max(s, int(bs) * 2) for s in _SIZES] if bs else None
+
+    def head(style_id, name, outline, idx):
+        rpr = (_font(hf) if hf else "") + "<w:b/>"
+        if sizes:
+            rpr += f'<w:sz w:val="{sizes[idx]}"/><w:szCs w:val="{sizes[idx]}"/>'
+        return (
+            f'<w:style w:type="paragraph" w:styleId="{style_id}"><w:name w:val="{name}"/>'
+            f'<w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:uiPriority w:val="{10 if idx == 0 else 9}"/>'
+            f'<w:qFormat/><w:pPr><w:keepNext/><w:keepLines/><w:spacing w:before="240" w:after="80"/>'
+            f'<w:outlineLvl w:val="{outline}"/></w:pPr><w:rPr>{rpr}</w:rPr></w:style>'
         )
+
+    styles = [head("Title", "Title", 0, 0)]
+    for lvl in range(1, 10):
+        styles.append(head(f"Heading{lvl}", f"heading {lvl}", min(8, lvl), lvl))
+    default_rpr = (_font(bf) if bf else "") + (f'<w:sz w:val="{int(bs) * 2}"/><w:szCs w:val="{int(bs) * 2}"/>' if bs else "")
     return (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         f'<w:styles {_NS}>'
-        '<w:docDefaults><w:rPrDefault><w:rPr>'
-        '<w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:cs="Calibri" w:eastAsia="Calibri"/>'
-        '<w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr></w:rPrDefault>'
+        f'<w:docDefaults><w:rPrDefault><w:rPr>{default_rpr}</w:rPr></w:rPrDefault>'
         '<w:pPrDefault><w:pPr><w:spacing w:after="120" w:line="264" w:lineRule="auto"/></w:pPr></w:pPrDefault>'
         '</w:docDefaults>'
         '<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/></w:style>'
-        + "".join(heads) + '</w:styles>'
+        + "".join(styles) + '</w:styles>'
     )
 
 
 def _run_xml(run: dict) -> str:
-    props = ""
+    props = _font(run["font"]) if run.get("font") else ""
     if run.get("b"):
         props += "<w:b/>"
     if run.get("i"):
         props += "<w:i/>"
+    if run.get("strike"):
+        props += "<w:strike/>"
+    if run.get("color"):
+        props += f'<w:color w:val="{escape(str(run["color"]))}"/>'
+    if run.get("size"):
+        props += f'<w:sz w:val="{int(run["size"]) * 2}"/><w:szCs w:val="{int(run["size"]) * 2}"/>'
     if run.get("u"):
         props += '<w:u w:val="single"/>'
+    if run.get("highlight"):
+        props += f'<w:shd w:val="clear" w:color="auto" w:fill="{escape(str(run["highlight"]))}"/>'
     if run.get("sup"):
         props += '<w:vertAlign w:val="superscript"/>'
     elif run.get("sub"):
@@ -81,14 +105,17 @@ def _run_xml(run: dict) -> str:
 
 def _block_xml(block: dict) -> str:
     if block["type"] == "heading":
-        lvl = max(1, min(9, int(block["level"])))
+        lvl = max(1, min(10, int(block["level"])))
+        style = "Title" if lvl == 1 else f"Heading{lvl - 1}"  # 10 levels: Title, Heading 1-9
         text = escape(_BAD_CHARS.sub("", block["text"]))
-        return (f'<w:p><w:pPr><w:pStyle w:val="Heading{lvl}"/></w:pPr>'
+        return (f'<w:p><w:pPr><w:pStyle w:val="{style}"/></w:pPr>'
                 f'<w:r><w:t xml:space="preserve">{text}</w:t></w:r></w:p>')
     return "<w:p>" + "".join(_run_xml(r) for r in block["runs"]) + "</w:p>"
 
 
-def write_docx(path: str, blocks: list) -> None:
+def write_docx(path: str, blocks: list, fonts: dict = None) -> None:
+    """Heading level 1 uses the Title style, level n uses Heading n-1 (up to 10 levels).
+    fonts: see _styles_xml; default is SUGGESTED_FONTS (Cambria bold headings, Calibri 10 body)."""
     body = "".join(_block_xml(b) for b in blocks) or "<w:p/>"
     sect = ('<w:sectPr><w:pgSz w:w="11906" w:h="16838"/>'
             '<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" '
@@ -100,4 +127,4 @@ def write_docx(path: str, blocks: list) -> None:
         z.writestr("_rels/.rels", _ROOT_RELS)
         z.writestr("word/document.xml", document)
         z.writestr("word/_rels/document.xml.rels", _DOC_RELS)
-        z.writestr("word/styles.xml", _styles_xml())
+        z.writestr("word/styles.xml", _styles_xml(SUGGESTED_FONTS if fonts is None else fonts))

@@ -6,7 +6,9 @@ The heavy lifting lives in two modules that are written separately:
 They are imported lazily at export time.
 """
 import html
+import os
 import re
+import textwrap
 import traceback
 from typing import Dict, List, Optional
 
@@ -24,10 +26,11 @@ DEFAULT_CONFIG = {
     "card_ordering": "creation",
     "skip_other_section": False,
     "merged_default": True,
-    "field_delimiter": "—",
-    "wrap_answer": True,
-    "answer_wrapper": "“”",
+    "field_delimiter": " — ",
     "remove_line_breaks": False,
+    "question_font": "",
+    "answer_font": "",
+    "last_export_dir": "",
     "saved_notetypes": {},
 }
 
@@ -58,11 +61,11 @@ def tag_matches(tag: str, segs: List[str]) -> bool:
 
 
 def _unescape(s: str) -> str:
-    return s.replace("\\t", "\t")
+    return s.replace("\\t", "\t").replace("\\n", "\n")
 
 
 def _show_escaped(s: str) -> str:
-    return s.replace("\t", "\\t")
+    return s.replace("\t", "\\t").replace("\n", "\\n")
 
 
 _FIELD_REF = re.compile(r"\{\{([^}]+)\}\}")
@@ -82,6 +85,58 @@ def _default_question(qfmt: str, fields: List[str]) -> Optional[str]:
 
 # --- SESSION STATE ---
 
+WRAPPERS = {
+    "none": ("None", None),
+    "paren": ("( )", ("(", ")")),
+    "square": ("[ ]", ("[", "]")),
+    "curly": ("{ }", ("{", "}")),
+    "angle": ("< >", ("<", ">")),
+    "dquote": ("“ ”", ("“", "”")),
+    "squote": ("‘ ’", ("‘", "’")),
+    "sdquote": ("\" \"", ('"', '"')),
+    "ssquote": ("' '", ("'", "'")),
+    "guil": ("« »", ("«", "»")),
+}
+
+
+def _clean_fmt(v) -> dict:
+    """Validate one field's saved settings: wrap key, delim, size, colour, b/i/u/strike."""
+    if not isinstance(v, dict):
+        return {}
+    out = {}
+    if v.get("wrap") in WRAPPERS and v["wrap"] != "none":
+        out["wrap"] = v["wrap"]
+    if isinstance(v.get("delim"), str) and v["delim"]:
+        out["delim"] = v["delim"]
+    if isinstance(v.get("size"), int) and not isinstance(v["size"], bool) and 1 <= v["size"] <= 72:
+        out["size"] = v["size"]
+    for ck in ("color", "hl"):
+        if isinstance(v.get(ck), str) and re.fullmatch(r"[0-9A-Fa-f]{6}", v[ck]):
+            out[ck] = v[ck].upper()
+    for k in ("b", "i", "u", "strike"):
+        if v.get(k) is True:
+            out[k] = True
+    return out
+
+
+def _resolve_fmt(card: "CardState") -> dict:
+    """Per-field settings in the form core.py expects (wrapper pair, unescaped delimiter)."""
+    out = {}
+    for f, d in card.fmt.items():
+        e = {}
+        pair = WRAPPERS.get(d.get("wrap", "none"), (None, None))[1]
+        if pair:
+            e["wrap"] = list(pair)
+        if d.get("delim"):
+            e["delim"] = _unescape(d["delim"])
+        for k in ("size", "color", "hl", "b", "i", "u", "strike"):
+            if d.get(k):
+                e[k] = d[k]
+        if e:
+            out[f] = e
+    return out
+
+
 class CardState:
     def __init__(self, ord_: int, name: str, default_q: Optional[str], fields: List[str]):
         self.ord = ord_
@@ -98,10 +153,11 @@ class CardState:
         self.ignored = set()
         self.order = list(self.fields)  # output order of all fields
         self.qset = self.default_set()  # fields that make up the question
+        self.fmt = {}  # field -> {wrap, delim, size, color, hl, b, i, u, strike}
 
     def is_default(self) -> bool:
         return (self.export and not self.ignored and self.order == self.fields
-                and self.qset == self.default_set())
+                and self.qset == self.default_set() and not self.fmt)
 
 
 class NTState:
@@ -143,6 +199,17 @@ class NTState:
         c = self.shown_card()
         (c.ignored.discard if field in c.ignored else c.ignored.add)(field)
 
+    def set_fmt(self, field: str, key: str, value):
+        """Set (or clear, for None/''/False/'none') one formatting key of a field on the shown card."""
+        c = self.shown_card()
+        d = c.fmt.setdefault(field, {})
+        if value in (None, "", False, "none"):
+            d.pop(key, None)
+        else:
+            d[key] = value
+        if not d:
+            c.fmt.pop(field, None)
+
     def set_export(self, idx: int, value: bool) -> bool:
         if not value and sum(1 for c in self.cards if c.export) <= 1:
             return False
@@ -152,19 +219,17 @@ class NTState:
     def reset_card(self):
         self.shown_card().reset()
 
-    def apply_to_all(self, what: str) -> int:
-        """Copy the shown card's ignored fields ('fields') or order + question ('question')
-        to every other exported card. Returns how many cards changed."""
+    def apply_to_all(self) -> int:
+        """Copy the shown card's field settings to every other exported card. Returns how many changed."""
         src = self.shown_card()
         n = 0
         for c in self.cards:
             if c is src or not c.export:
                 continue
-            if what == "fields":
-                c.ignored = set(src.ignored)
-            else:
-                c.order = list(src.order)
-                c.qset = set(src.qset)
+            c.ignored = set(src.ignored)
+            c.order = list(src.order)
+            c.qset = set(src.qset)
+            c.fmt = {k: dict(v) for k, v in src.fmt.items()}
             n += 1
         return n
 
@@ -183,6 +248,8 @@ class NTState:
                 d["order"] = list(c.order)
             if c.qset != c.default_set():
                 d["question"] = [f for f in c.order if f in c.qset]
+            if c.fmt:
+                d["fmt"] = {k: dict(v) for k, v in c.fmt.items()}
             out[c.name] = d
         return out
 
@@ -200,6 +267,9 @@ class NTState:
                 c.order = order + [f for f in self.fields if f not in order]
             if "question" in d:
                 c.qset = {f for f in d["question"] if f in self.fields}
+            if isinstance(d.get("fmt"), dict):
+                cleaned = {f: _clean_fmt(v) for f, v in d["fmt"].items() if f in self.fields}
+                c.fmt = {f: v for f, v in cleaned.items() if v}
 
 
 def _raw_config() -> dict:
@@ -428,53 +498,406 @@ class TagPickerDialog(QDialog):
         self.accept()
 
 
+DRAG_MIME = "application/x-export2doc-field"
+COL_W = {"handle": 18, "x": 30, "q": 28, "a": 28, "wrap": 84, "delim": 64, "fmt": 64}
+
+
 def _plain(s: str, n: int = 60) -> str:
     t = html.unescape(re.sub(r"<[^>]+>", " ", s or ""))
     t = " ".join(t.split())
     return t[:n] + "…" if len(t) > n else t
 
 
-class FieldList(QListWidget):
-    """Checkable, drag-to-reorder list of fields."""
-    reordered = pyqtSignal()
+def _tip(text: str, width: int = 70) -> str:
+    """Plain-text tooltips don't wrap by themselves, so break long ones into lines."""
+    return "\n".join(textwrap.fill(p, width) for p in text.split("\n"))
 
-    def __init__(self, parent=None):
+
+class XButton(QToolButton):
+    hovered = pyqtSignal(bool)
+
+    def enterEvent(self, event):
+        self.hovered.emit(True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self.hovered.emit(False)
+        super().leaveEvent(event)
+
+
+class DragHandle(QLabel):
+    def __init__(self, row, field: str):
+        super().__init__("⠿")
+        self.row, self.field = row, field
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setCursor(Qt.CursorShape.SizeAllCursor)
+        self.setToolTip("Drag to reorder")
+        self._press = None
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self._press = e.position().toPoint()
+
+    def mouseMoveEvent(self, e):
+        if self._press is None or not (e.buttons() & Qt.MouseButton.LeftButton):
+            return
+        if (e.position().toPoint() - self._press).manhattanLength() < QApplication.startDragDistance():
+            return
+        self._press = None
+        drag = QDrag(self)
+        mime = QMimeData()
+        mime.setData(DRAG_MIME, self.field.encode("utf-8"))
+        drag.setMimeData(mime)
+        drag.setPixmap(self.row.grab())
+        drag.exec(Qt.DropAction.MoveAction)
+
+    def mouseReleaseEvent(self, e):
+        self._press = None
+
+
+class RowsContainer(QWidget):
+    dropped = pyqtSignal(str, int)  # field name, target index among all rows
+
+    def __init__(self):
+        super().__init__()
+        self.setAcceptDrops(True)
+        self.lay = QVBoxLayout(self)
+        self.lay.setContentsMargins(0, 0, 0, 0)
+        self.lay.setSpacing(2)
+        # insertion marker shown while dragging
+        self.line = QFrame(self)
+        self.line.setFixedHeight(3)
+        self.line.setStyleSheet("background: #4a9eff; border-radius: 1px;")
+        self.line.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.line.hide()
+
+    def _rows(self) -> list:
+        return [w for w in (self.lay.itemAt(i).widget() for i in range(self.lay.count())) if w is not None]
+
+    def _index_at(self, y: int) -> int:
+        idx = 0
+        for i, w in enumerate(self._rows()):
+            if y > w.geometry().center().y():
+                idx = i + 1
+        return idx
+
+    def _show_line(self, idx: int):
+        rows = self._rows()
+        if not rows:
+            return
+        if idx <= 0:
+            y = rows[0].geometry().top()
+        elif idx >= len(rows):
+            y = rows[-1].geometry().bottom() + 1
+        else:
+            y = (rows[idx - 1].geometry().bottom() + rows[idx].geometry().top()) // 2
+        self.line.setGeometry(4, max(0, y - 1), max(0, self.width() - 8), 3)
+        self.line.show()
+        self.line.raise_()
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasFormat(DRAG_MIME):
+            e.acceptProposedAction()
+
+    def dragMoveEvent(self, e):
+        if e.mimeData().hasFormat(DRAG_MIME):
+            self._show_line(self._index_at(int(e.position().y())))
+            e.acceptProposedAction()
+
+    def dragLeaveEvent(self, e):
+        self.line.hide()
+
+    def dropEvent(self, e):
+        self.line.hide()
+        if not e.mimeData().hasFormat(DRAG_MIME):
+            return
+        name = bytes(e.mimeData().data(DRAG_MIME)).decode("utf-8")
+        idx = self._index_at(int(e.position().y()))
+        e.acceptProposedAction()
+        self.dropped.emit(name, idx)
+
+
+class FormatDialog(QDialog):
+    """Font size, text colour, highlight colour, bold, italic, underline and strikethrough for one field."""
+
+    _BTN_CSS = ("QToolButton { border: 1px solid gray; border-radius: 4px; padding: 0px 10px; }"
+                "QToolButton:hover { background: rgba(128,128,128,60); }")
+
+    def __init__(self, parent, field: str, cur: dict):
         super().__init__(parent)
-        self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
-        self.setDefaultDropAction(Qt.DropAction.MoveAction)
-        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setWindowTitle(f"Format: {field}")
+        self.vals = {"color": cur.get("color"), "hl": cur.get("hl")}
+        self.btns = {}
+        lay = QFormLayout(self)
+        self.size = QSpinBox()
+        self.size.setRange(0, 72)
+        self.size.setSpecialValueText("Default")
+        self.size.setSuffix(" pt")
+        self.size.setValue(int(cur.get("size") or 0))
+        lay.addRow("Font size", self.size)
+        lay.addRow("Text colour", self._color_row("color", "Choose a text colour"))
+        hl_tip = _tip("Choose a highlight colour. Text left on its default colour switches to black or white "
+                      "automatically in Word, so it stays readable; there is no need to set a text colour yourself.")
+        hl_lbl = QLabel("Highlight colour")
+        hl_lbl.setToolTip(hl_tip)
+        lay.addRow(hl_lbl, self._color_row("hl", hl_tip))
+        self.cbs = {}
+        for key, label in (("b", "Bold"), ("i", "Italic"), ("u", "Underline"), ("strike", "Strikethrough")):
+            cb = QCheckBox(label)
+            cb.setChecked(bool(cur.get(key)))
+            self.cbs[key] = cb
+            lay.addRow(cb)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        qconnect(buttons.accepted, self.accept)
+        qconnect(buttons.rejected, self.reject)
+        lay.addRow(buttons)
 
-    def dropEvent(self, event):
-        super().dropEvent(event)
-        self.reordered.emit()
+    def _color_row(self, key: str, tip: str) -> QHBoxLayout:
+        btn = QToolButton()
+        btn.setFixedSize(104, 26)
+        btn.setToolTip(tip)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        reset = QToolButton()
+        reset.setText("Reset")
+        reset.setFixedSize(64, 26)
+        reset.setStyleSheet(self._BTN_CSS)
+        reset.setCursor(Qt.CursorShape.PointingHandCursor)
+        reset.setToolTip("Go back to the default")
+        qconnect(btn.clicked, lambda: self._pick(key))
+        qconnect(reset.clicked, lambda: self._set(key, None))
+        self.btns[key] = btn
+        row = QHBoxLayout()
+        row.addWidget(btn)
+        row.addWidget(reset)
+        row.addStretch()
+        self._paint(key)
+        return row
+
+    def _paint(self, key: str):
+        btn, val = self.btns[key], self.vals[key]
+        if val:
+            btn.setText("")
+            btn.setStyleSheet(f"QToolButton {{ background: #{val}; border: 1px solid gray; border-radius: 4px; }}")
+        else:
+            btn.setText("Choose…")
+            btn.setStyleSheet(self._BTN_CSS)
+
+    def _set(self, key: str, val):
+        self.vals[key] = val
+        self._paint(key)
+
+    def _pick(self, key: str):
+        cur = self.vals[key]
+        start = QColor("#" + cur) if cur else QColor("#FFFF00" if key == "hl" else "#000000")
+        c = QColorDialog.getColor(start, self)
+        if c.isValid():
+            self._set(key, c.name()[1:].upper())
+
+    def result_fmt(self) -> dict:
+        out = {"size": self.size.value() or None, "color": self.vals["color"], "hl": self.vals["hl"]}
+        for k, cb in self.cbs.items():
+            out[k] = cb.isChecked()
+        return out
+
+
+class LetterBox(QToolButton):
+    """Box that shows its letter (Q or A) when checked. The panel owns the state, so clicks never toggle it."""
+
+    def __init__(self, letter: str, color: str):
+        super().__init__()
+        self.color = color
+        self.setText(letter)
+        self.setCheckable(True)
+        self.setFixedSize(COL_W["q"] - 2, 24)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.toggled.connect(lambda _c: self._paint())
+        self._paint()
+
+    def nextCheckState(self):
+        pass
+
+    def _paint(self):
+        if self.isChecked():
+            self.setStyleSheet(
+                f"QToolButton {{ border: 1px solid {self.color}; border-radius: 4px; background: {self.color};"
+                " color: white; font-weight: bold; }"
+                "QToolButton:disabled { background: rgba(128,128,128,110); border-color: rgba(128,128,128,110); }")
+        else:
+            self.setStyleSheet(
+                "QToolButton { border: 1px solid gray; border-radius: 4px; color: transparent; }"
+                "QToolButton:hover:enabled { color: gray; }"
+                "QToolButton:disabled { border-color: rgba(128,128,128,80); }")
+
+
+class FieldRow(QFrame):
+    """handle | skip (✕) | Q | A | field | wrapper | delimiter | format"""
+
+    def __init__(self, panel, field: str, card: CardState, locked: bool, cloze: bool, is_q: bool):
+        super().__init__()
+        self.setObjectName("fieldrow")
+        self.ignored = field in card.ignored
+        fm = card.fmt.get(field, {})
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(4, 2, 4, 2)
+        lay.setSpacing(6)
+
+        handle = DragHandle(self, field)
+        handle.setFixedWidth(COL_W["handle"])
+        lay.addWidget(handle)
+
+        self.x_btn = XButton()
+        self.x_btn.setText("✕")
+        self.x_btn.setFixedSize(COL_W["x"], 24)
+        self.x_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        if locked:
+            self.x_btn.setEnabled(False)
+            self.x_btn.setToolTip("Contains the cloze text; always exported.")
+        else:
+            self.x_btn.setToolTip("Include this field again" if self.ignored else "Leave this field out of the export")
+        self.x_btn.hovered.connect(self._style)
+        qconnect(self.x_btn.clicked, lambda: panel._on_x(field))
+        lay.addWidget(self.x_btn)
+
+        self.q_box = LetterBox("Q", "#4a9eff")
+        self.a_box = LetterBox("A", "#2ea043")
+        self.q_box.setChecked(is_q and not self.ignored)
+        self.a_box.setChecked((not is_q) and not self.ignored)
+        self.q_box.setToolTip("Part of the question")
+        self.a_box.setToolTip("Part of the answer")
+        for box in (self.q_box, self.a_box):
+            box.setEnabled(not cloze and not self.ignored)
+            qconnect(box.clicked, lambda: panel._on_qa(field))
+            lay.addWidget(box)
+
+        self.name = QLabel(field)
+        lay.addWidget(self.name, 1)
+
+        self.wrap = QComboBox()
+        for key, (label, _pair) in WRAPPERS.items():
+            self.wrap.addItem(label, key)
+        self.wrap.setCurrentIndex(max(0, self.wrap.findData(fm.get("wrap", "none"))))
+        self.wrap.setFixedWidth(COL_W["wrap"])
+        self.wrap.setToolTip("Wrap this field in brackets or quotes")
+        qconnect(self.wrap.activated, lambda _i: panel._on_wrap(field, self.wrap.currentData()))
+        lay.addWidget(self.wrap)
+
+        self.delim = QLineEdit(fm.get("delim", ""))
+        self.delim.setPlaceholderText(_show_escaped(get_config()["field_delimiter"]) or "default")
+        self.delim.setFixedWidth(COL_W["delim"])
+        self.delim.setToolTip(_tip("Text placed after this field, before the next one (it takes this field's "
+                              "formatting). Blank uses the default delimiter. \\t = tab, \\n = line break."))
+        qconnect(self.delim.textEdited, lambda t: panel._on_delim(field, t))
+        lay.addWidget(self.delim)
+
+        self.fmt_btn = QToolButton()
+        self.fmt_btn.setFixedSize(COL_W["fmt"], 24)
+        self.fmt_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.fmt_btn.setStyleSheet(
+            "QToolButton { border: 1px solid gray; border-radius: 4px; padding: 0px 4px; }"
+            "QToolButton:hover:enabled { background: rgba(128,128,128,60); }"
+            "QToolButton:disabled { color: gray; border-color: rgba(128,128,128,80); }")
+        bits = [f"{k}: {fm[k]}" for k in ("size", "color", "hl") if fm.get(k)]
+        bits += [n for k, n in (("b", "bold"), ("i", "italic"), ("u", "underline"), ("strike", "strikethrough"))
+                 if fm.get(k)]
+        if bits:
+            self.fmt_btn.setText("Aa ●")
+            self.fmt_btn.setToolTip("Formatting: " + ", ".join(bits))
+        else:
+            self.fmt_btn.setText("Aa")
+            self.fmt_btn.setToolTip("Font size, colour, bold, italic, underline, strikethrough")
+        qconnect(self.fmt_btn.clicked, lambda: panel._on_fmt(field))
+        lay.addWidget(self.fmt_btn)
+        self._style(False)
+
+    def _style(self, hover: bool):
+        bg = "rgba(232,17,35,60)" if hover else "transparent"
+        self.setStyleSheet(f"#fieldrow {{ background: {bg}; border-radius: 4px; }}")
+        self.name.setStyleSheet("color: gray; text-decoration: line-through;" if self.ignored else "")
+        for w in (self.wrap, self.delim, self.fmt_btn):
+            w.setEnabled(not self.ignored)
+        # the ✕ only shows on hover, or once the field is skipped
+        idle = ("color: gray; background: rgba(128,128,128,90);" if self.ignored else "color: transparent;")
+        self.x_btn.setStyleSheet(
+            f"QToolButton {{ border: 1px solid gray; border-radius: 4px; {idle} }}"
+            "QToolButton:hover:enabled { background: #e81123; color: white; border-color: #e81123; }")
+
+
+def _contrast(hex6: str) -> str:
+    """Black or white text, whichever reads better on this background (what Word's automatic colour does)."""
+    r, g, b = (int(hex6[i:i + 2], 16) for i in (0, 2, 4))
+    return "#000000" if 0.299 * r + 0.587 * g + 0.114 * b > 140 else "#ffffff"
+
+
+def _runs_html(runs: List[dict]) -> str:
+    """Render core's run dicts as rich text for the example preview."""
+    out = []
+    for r in runs:
+        t = html.escape(r["text"]).replace("\n", "<br>").replace("\t", "&nbsp;&nbsp;&nbsp;&nbsp;")
+        css = []
+        if r.get("b"):
+            css.append("font-weight:bold")
+        if r.get("i"):
+            css.append("font-style:italic")
+        deco = [x for k, x in (("u", "underline"), ("strike", "line-through")) if r.get(k)]
+        if deco:
+            css.append("text-decoration:" + " ".join(deco))
+        if r.get("color"):
+            css.append(f"color:#{r['color']}")
+        if r.get("highlight"):
+            css.append(f"background-color:#{r['highlight']}")
+            if not r.get("color"):
+                css.append(f"color:{_contrast(r['highlight'])}")
+        if r.get("size"):
+            css.append(f"font-size:{r['size']}pt")
+        if r.get("font"):
+            css.append(f"font-family:{r['font'].replace(chr(39), '')}")
+        if r.get("sup"):
+            t = f"<sup>{t}</sup>"
+        elif r.get("sub"):
+            t = f"<sub>{t}</sub>"
+        out.append(f"<span style='{';'.join(css)}'>{t}</span>")
+    return "".join(out)
+
+
+class FormatPreviewHelper:
+    @staticmethod
+    def css(d: dict) -> str:
+        css = []
+        if d.get("b"):
+            css.append("font-weight:bold")
+        if d.get("i"):
+            css.append("font-style:italic")
+        deco = [x for k, x in (("u", "underline"), ("strike", "line-through")) if d.get(k)]
+        if deco:
+            css.append("text-decoration:" + " ".join(deco))
+        if d.get("color"):
+            css.append(f"color:#{d['color']}")
+        if d.get("hl"):
+            css.append(f"background-color:#{d['hl']}")
+            if not d.get("color"):
+                css.append(f"color:{_contrast(d['hl'])}")
+        return ";".join(css)
 
 
 class NTPanel(QWidget):
-    """One note type. mode 'fields' = collapsible ignore-list;
-    mode 'question' = tick question fields, drag to reorder, live preview."""
+    """One note type: collapsible, with a card selector and the merged field table."""
 
-    def __init__(self, state: NTState, mode: str, count: int, sample: dict, parent=None):
+    def __init__(self, state: NTState, count: int, sample: dict, parent=None):
         super().__init__(parent)
         self.s = state
-        self.mode = mode
         self.sample = sample
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 8)
         title = f"{state.name}  ({count} note{'s' if count != 1 else ''}" + (", cloze)" if state.is_cloze else ")")
 
-        if mode == "fields":
-            self.header = QToolButton()
-            self.header.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-            self.header.setText(" " + title)
-            self.header.setCursor(Qt.CursorShape.PointingHandCursor)
-            self.header.setStyleSheet("QToolButton { border: none; font-weight: bold; }")
-            qconnect(self.header.clicked, self._toggle)
-            outer.addWidget(self.header)
-        else:
-            lbl = QLabel(title)
-            lbl.setStyleSheet("font-weight: bold;")
-            outer.addWidget(lbl)
+        self.header = QToolButton()
+        self.header.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.header.setText(" " + title)
+        self.header.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.header.setToolTip("Click to show or hide this note type's fields")
+        self.header.setStyleSheet("QToolButton { border: none; font-weight: bold; }")
+        qconnect(self.header.clicked, self._toggle)
+        outer.addWidget(self.header)
 
         self.body = QWidget()
         body = QVBoxLayout(self.body)
@@ -496,48 +919,64 @@ class NTPanel(QWidget):
         reset_btn = QPushButton("Reset this card")
         qconnect(reset_btn.clicked, self._on_reset)
         apply_btn = QPushButton("Apply to all cards")
-        apply_btn.setToolTip(
-            "Copy this card's ignored fields to every other exported card." if mode == "fields" else
-            "Copy this card's question fields and field order to every other exported card.")
+        apply_btn.setToolTip(_tip("Copy this card's fields, order, wrappers, delimiters and formatting "
+                             "to every other exported card."))
         qconnect(apply_btn.clicked, self._on_apply)
         row.addWidget(reset_btn)
         row.addWidget(apply_btn)
         row.addStretch()
         body.addWidget(self.sel_row)
 
-        if mode == "fields":
-            self.chip_host = QWidget()
-            self.flow = FlowLayout()
-            self.flow.setContentsMargins(0, 4, 0, 0)
-            self.chip_host.setLayout(self.flow)
-            body.addWidget(self.chip_host)
-        else:
-            body.addWidget(_hint("Tick the field(s) that make up the question; unticked fields become the answer. "
-                                 "Drag fields to change their order."))
-            self.list = FieldList()
-            qconnect(self.list.itemChanged, self._on_item_changed)
-            qconnect(self.list.reordered, self._on_reordered)
-            body.addWidget(self.list)
-            self.preview = QFrame()
-            self.preview.setStyleSheet("QFrame { border: 1px solid gray; border-radius: 4px; }"
-                                       "QLabel { border: none; }")
-            pv = QVBoxLayout(self.preview)
-            pv.setContentsMargins(10, 8, 10, 8)
-            cap = _hint("Preview (first selected note of this type; the Format page's delimiter joins multiple fields)")
-            pv.addWidget(cap)
-            self.prev_q = QLabel()
-            self.prev_a = QLabel()
-            for l in (self.prev_q, self.prev_a):
-                l.setWordWrap(True)
-                l.setTextFormat(Qt.TextFormat.RichText)
-                pv.addWidget(l)
-            body.addWidget(self.preview)
+        # column headings
+        head = QWidget()
+        hl = QHBoxLayout(head)
+        hl.setContentsMargins(4, 0, 4, 0)
+        hl.setSpacing(6)
 
-        # save row
+        def col(text, width=None, tip=""):
+            lbl = QLabel(text)
+            lbl.setStyleSheet("color: gray; font-weight: bold;")
+            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter if width else Qt.AlignmentFlag.AlignLeft)
+            if width:
+                lbl.setFixedWidth(width)
+            if tip:
+                lbl.setToolTip(tip)
+            hl.addWidget(lbl, 0 if width else 1)
+
+        col("", COL_W["handle"])
+        col("Skip", COL_W["x"], "Click ✕ to leave a field out. The row turns red on hover, then grey and struck through.")
+        col("Q", COL_W["q"], "Click to make the field part of the question.")
+        col("A", COL_W["a"], "Click to make the field part of the answer.")
+        col("Field")
+        col("Wrapper", COL_W["wrap"])
+        col("Delim.", COL_W["delim"], "Text placed after the field, before the next one.")
+        col("Format", COL_W["fmt"])
+        body.addWidget(head)
+
+        self.rows = RowsContainer()
+        qconnect(self.rows.dropped, self._on_drop)
+        body.addWidget(self.rows)
+
+        self.preview = QFrame()
+        self.preview.setStyleSheet("QFrame { border: 1px solid gray; border-radius: 4px; }"
+                                   "QLabel { border: none; }")
+        pv = QVBoxLayout(self.preview)
+        pv.setContentsMargins(10, 8, 10, 8)
+        pv.addWidget(_hint("Preview"))
+        self.preview.setToolTip("The first selected note of this type, using the settings above.")
+        self.prev_q = QLabel()
+        self.prev_a = QLabel()
+        for l in (self.prev_q, self.prev_a):
+            l.setWordWrap(True)
+            l.setTextFormat(Qt.TextFormat.RichText)
+            pv.addWidget(l)
+        body.addWidget(self.preview)
+        self.preview.setVisible(not state.is_cloze)
+
         srow = QHBoxLayout()
         self.save_btn = QPushButton("Save for this note type")
-        self.save_btn.setToolTip("Remember these settings (all cards) in the add-on config, so they load "
-                                 "automatically next time. Only changes from the defaults are stored.")
+        self.save_btn.setToolTip(_tip("Remember these settings (all cards) in the add-on config, so they load "
+                                 "automatically next time. Only changes from the defaults are stored."))
         qconnect(self.save_btn.clicked, self._on_save)
         self.forget_btn = QPushButton("Forget saved")
         qconnect(self.forget_btn.clicked, self._on_forget)
@@ -551,6 +990,9 @@ class NTPanel(QWidget):
     # -- state -> widgets
     def refresh(self):
         s = self.s
+        card = s.shown_card()
+        self.header.setArrowType(Qt.ArrowType.DownArrow if s.expanded else Qt.ArrowType.RightArrow)
+        self.body.setVisible(s.expanded)
         self.sel_row.setVisible(s.multi_card)
         if s.multi_card:
             self.card_combo.blockSignals(True)
@@ -559,47 +1001,48 @@ class NTPanel(QWidget):
             self.card_combo.setCurrentIndex(s.current)
             self.card_combo.blockSignals(False)
             self.export_cb.blockSignals(True)
-            self.export_cb.setChecked(s.shown_card().export)
+            self.export_cb.setChecked(card.export)
             self.export_cb.blockSignals(False)
         self.forget_btn.setVisible(has_saved(s))
-        card = s.shown_card()
 
-        if self.mode == "fields":
-            self.header.setArrowType(Qt.ArrowType.DownArrow if s.expanded else Qt.ArrowType.RightArrow)
-            self.body.setVisible(s.expanded)
-            _clear_flow(self.flow)
-            for f in s.fields:
-                locked = f == s.locked_field
-                chip = Chip(f, tip="Contains the cloze text; always exported." if locked else
-                            "Click to leave this field out of the export.", locked=locked)
-                chip.set_struck(f in card.ignored)
-                chip.clicked.connect(lambda name=f: self._on_chip(name))
-                self.flow.addWidget(chip)
-        else:
-            q, _a = s.split(card)
-            self.list.blockSignals(True)
-            self.list.clear()
-            for f in card.order:
-                if f in card.ignored:
-                    continue
-                it = QListWidgetItem(f)
-                it.setCheckState(Qt.CheckState.Checked if f in q else Qt.CheckState.Unchecked)
-                self.list.addItem(it)
-            self.list.blockSignals(False)
-            rows = self.list.count()
-            self.list.setFixedHeight(max(self.list.sizeHintForRow(0), 24) * rows + 8 if rows else 0)
-            self._update_preview()
+        lay = self.rows.lay
+        while lay.count():
+            w = lay.takeAt(0).widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        q, _a = s.split(card)
+        for f in card.order:
+            lay.addWidget(FieldRow(self, f, card, f == s.locked_field, s.is_cloze, f in q))
+        self._update_preview()
+
+    def _delim(self, card: CardState, f: str) -> str:
+        d = _unescape(card.fmt.get(f, {}).get("delim") or get_config()["field_delimiter"])
+        return d.replace("\t", " ⇥ ").replace("\n", " ↵ ")
+
+    def _group_html(self, card: CardState, fields: List[str]) -> str:
+        out = ""
+        for k, f in enumerate(fields):
+            if k:
+                pcss = FormatPreviewHelper.css(card.fmt.get(fields[k - 1], {}))
+                out += f"<span style='{pcss}'>{html.escape(self._delim(card, fields[k - 1]))}</span>"
+            d = card.fmt.get(f, {})
+            txt = html.escape(_plain(self.sample.get(f, "")) or f"[{f} is empty]")
+            pair = WRAPPERS.get(d.get("wrap", "none"), (None, None))[1]
+            if pair:
+                txt = html.escape(pair[0]) + txt + html.escape(pair[1])
+            out += f"<span style='{FormatPreviewHelper.css(d)}'>{txt}</span>"
+        return out
 
     def _update_preview(self):
-        q, a = self.s.split(self.s.shown_card())
-
-        def join(fields):
-            return "  ▪  ".join(html.escape(_plain(self.sample.get(f, "")) or f"[{f} is empty]") for f in fields)
-
-        qt = join(q) or "<i>QUESTION</i>"
-        at = join(a) or "<i>ANSWER</i>"
-        self.prev_q.setText(f"<b style='color:#4a9eff'>QUESTION</b>&nbsp;&nbsp;{qt}")
-        self.prev_a.setText(f"<b style='color:#2ea043'>ANSWER</b>&nbsp;&nbsp;&nbsp;&nbsp;{at}")
+        if self.s.is_cloze:
+            return
+        card = self.s.shown_card()
+        q, a = self.s.split(card)
+        self.prev_q.setText("<b style='color:#4a9eff'>QUESTION</b>&nbsp;&nbsp;"
+                            + (self._group_html(card, q) or "<i>QUESTION</i>"))
+        self.prev_a.setText("<b style='color:#2ea043'>ANSWER</b>&nbsp;&nbsp;&nbsp;&nbsp;"
+                            + (self._group_html(card, a) or "<i>ANSWER</i>"))
 
     # -- handlers
     def _toggle(self):
@@ -615,35 +1058,55 @@ class NTPanel(QWidget):
             tooltip("At least one card must be exported.")
         self.refresh()
 
-    def _on_chip(self, field: str):
+    def _on_x(self, field: str):
         self.s.toggle_ignore(field)
         self.refresh()
 
-    def _on_item_changed(self, item):
+    def _on_qa(self, field: str):
+        """Clicking either the Q or the A box flips the field to the other side."""
         card = self.s.shown_card()
-        checked = [self.list.item(i).text() for i in range(self.list.count())
-                   if self.list.item(i).checkState() == Qt.CheckState.Checked]
-        if not checked:
-            self.list.blockSignals(True)
-            item.setCheckState(Qt.CheckState.Checked)
-            self.list.blockSignals(False)
-            tooltip("At least one question field is required.")
-            return
-        card.qset = set(checked)
+        q, _a = self.s.split(card)
+        if field in q:
+            if len(q) == 1:
+                tooltip("At least one question field is required.")
+                return
+            card.qset = (set(q) - {field}) | (card.qset & card.ignored)
+        else:
+            card.qset = set(q) | {field} | (card.qset & card.ignored)
+        self.refresh()
+
+    def _on_wrap(self, field: str, key: str):
+        self.s.set_fmt(field, "wrap", key)
         self._update_preview()
 
-    def _on_reordered(self):
-        card = self.s.shown_card()
-        visible = iter(self.list.item(i).text() for i in range(self.list.count()))
-        card.order = [f if f in card.ignored else next(visible) for f in card.order]
+    def _on_delim(self, field: str, text: str):
+        self.s.set_fmt(field, "delim", text)
         self._update_preview()
+
+    def _on_fmt(self, field: str):
+        dlg = FormatDialog(self, field, self.s.shown_card().fmt.get(field, {}))
+        if dlg.exec():
+            for k, v in dlg.result_fmt().items():
+                self.s.set_fmt(field, k, v)
+            self.refresh()
+
+    def _on_drop(self, name: str, idx: int):
+        order = self.s.shown_card().order
+        if name not in order:
+            return
+        old = order.index(name)
+        order.pop(old)
+        if idx > old:
+            idx -= 1
+        order.insert(max(0, min(idx, len(order))), name)
+        QTimer.singleShot(0, self.refresh)  # rebuild after the drag has fully finished
 
     def _on_reset(self):
         self.s.reset_card()
         self.refresh()
 
     def _on_apply(self):
-        n = self.s.apply_to_all("fields" if self.mode == "fields" else "question")
+        n = self.s.apply_to_all()
         tooltip(f"Applied to {n} other card(s)." if n else "No other exported cards to apply to.")
 
     def _on_save(self):
@@ -661,11 +1124,10 @@ class NTPanel(QWidget):
 
 # --- MAIN DIALOG ---
 
-PAGE_ORG, PAGE_FIELDS, PAGE_QUESTION, PAGE_FORMAT = range(4)
+PAGE_ORG, PAGE_FIELDS, PAGE_FORMAT = range(3)
 PAGE_TITLES = {
     PAGE_ORG: "Organisation",
-    PAGE_FIELDS: "Fields to export",
-    PAGE_QUESTION: "Question field",
+    PAGE_FIELDS: "Fields, question and answer",
     PAGE_FORMAT: "Format",
 }
 
@@ -702,6 +1164,7 @@ class ExportDialog(QDialog):
         self.states: Dict[int, NTState] = {}
         self.counts: Dict[int, int] = {}
         self.samples: Dict[int, dict] = {}
+        self.first_notes: Dict[int, dict] = {}
         self.tag_counts: Dict[str, int] = {}
         self.io_excluded = 0
         for nid in note_ids:
@@ -724,6 +1187,7 @@ class ExportDialog(QDialog):
                 self.states[note.mid] = _get_state(nt)
                 self.counts[note.mid] = self.counts.get(note.mid, 0) + 1
                 self.samples.setdefault(note.mid, dict(note.items()))
+                self.first_notes.setdefault(note.mid, self.notes[-1])
                 for t in note.tags:
                     self.tag_counts[t] = self.tag_counts.get(t, 0) + 1
             except Exception:
@@ -746,13 +1210,11 @@ class ExportDialog(QDialog):
             PAGE_FIELDS: self._build_fields_page(),
             PAGE_FORMAT: self._build_format_page(),
         }
-        if self.has_basic:
-            self.page_widgets[PAGE_QUESTION] = self._build_question_page()
         for pid in sorted(self.page_widgets):
             self.stack.addWidget(self.page_widgets[pid])
         lay.addWidget(self.stack, 1)
 
-        self.order = [p for p in (PAGE_ORG, PAGE_FIELDS, PAGE_QUESTION, PAGE_FORMAT) if p in self.page_widgets]
+        self.order = [p for p in (PAGE_ORG, PAGE_FIELDS, PAGE_FORMAT)]
         self.pos = 0
 
         btns = QHBoxLayout()
@@ -778,10 +1240,12 @@ class ExportDialog(QDialog):
 
         row = QHBoxLayout()
         lbl = QLabel("Tag hierarchy:")
-        tip = ("The tag hierarchy decides the heading hierarchy.\n"
-               "Example: for Biology::Cells::Mitochondria, \"Biology\" becomes Heading 1,\n"
-               "\"Cells\" Heading 2 and \"Mitochondria\" Heading 3. Each note is written as a paragraph\n"
-               "under the heading of its matching tag. Only tags found in the selected notes are used.")
+        tip = _tip("The tag hierarchy decides the heading hierarchy. For Biology::Cells::Mitochondria, "
+                   "\"Biology\" is the top heading (Title), \"Cells\" is Heading 1 and \"Mitochondria\" is "
+                   "Heading 2. The top heading is the highest-level tag written here, i.e. the part with no :: "
+                   "to its left. You can trim parent tags: typing Cells::Mitochondria starts the headings at "
+                   "\"Cells\". Each note becomes a paragraph under the heading of its matching tag. "
+                   "Only tags found in the selected notes are used.")
         lbl.setToolTip(tip)
         self.tag_edit = QLineEdit()
         self.tag_edit.setPlaceholderText("e.g. Biology::Cells")
@@ -792,25 +1256,31 @@ class ExportDialog(QDialog):
         row.addWidget(self.tag_edit, 1)
         row.addWidget(pick)
         lay.addLayout(row)
-        lay.addWidget(_hint(
-            "The largest heading (Heading 1) is the highest-level tag written here, i.e. the part "
-            "with no :: to its left. You can trim parent tags: typing Cells::Mitochondria starts "
-            "the headings at \"Cells\"."))
         self.tag_status = QLabel()
         self.tag_status.setWordWrap(True)
         lay.addWidget(self.tag_status)
+
+        self.skip_other_cb = QCheckBox("Leave out notes that don't have this tag")
+        self.skip_other_cb.setChecked(bool(self.conf["skip_other_section"]))
+        self.skip_other_cb.setToolTip(_tip(
+            "Selected notes that don't have the tag above are normally added at the end of the document under "
+            "a heading called \"Other\". Tick this to leave them out of the export instead."))
+        lay.addWidget(self.skip_other_cb)
+
 
         lay.addSpacing(10)
         drow = QHBoxLayout()
         drow.addWidget(QLabel("Heading depth:"))
         self.depth_spin = QSpinBox()
-        self.depth_spin.setRange(1, 9)
-        self.depth_spin.setValue(max(1, min(9, int(self.conf["heading_depth"]))))
+        self.depth_spin.setRange(1, 10)
+        self.depth_spin.setValue(max(1, min(10, int(self.conf["heading_depth"]))))
         drow.addWidget(self.depth_spin)
         drow.addStretch()
         lay.addLayout(drow)
-        lay.addWidget(_hint("Up to Heading 9. Tags further down the hierarchy than this depth are ignored "
-                            "when creating headings; their notes sit under the deepest heading."))
+        depth_tip = _tip("Up to 10 levels: the top level is Word's Title, then Heading 1 to Heading 9. Tags deeper "
+                         "than this limit don't get their own heading; their notes sit under the deepest heading.")
+        self.depth_spin.setToolTip(depth_tip)
+        drow.itemAt(0).widget().setToolTip(depth_tip)
 
         lay.addSpacing(10)
         orow = QHBoxLayout()
@@ -822,11 +1292,12 @@ class ExportDialog(QDialog):
         orow.addWidget(self.order_combo)
         orow.addStretch()
         lay.addLayout(orow)
-        lay.addWidget(_hint("Sub-headings follow browser ordering (alphabetical / numerical)."))
+        order_tip = _tip("Applies to the notes within each heading. Sub-headings always follow the browser's "
+                         "order (alphabetical / numerical).")
+        self.order_combo.setToolTip(order_tip)
+        orow.itemAt(0).widget().setToolTip(order_tip)
 
-        self.skip_other_cb = QCheckBox("Skip notes with no matching tag (no \"Other\" section)")
-        self.skip_other_cb.setChecked(bool(self.conf["skip_other_section"]))
-        lay.addWidget(self.skip_other_cb)
+
 
         if self.io_excluded:
             warn = QLabel(f"{self.io_excluded} Image Occlusion note(s) in the selection can't be exported and are excluded.")
@@ -843,29 +1314,10 @@ class ExportDialog(QDialog):
     def _build_fields_page(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
-        lay.addWidget(_hint("Click a field to leave it out of the export (it is greyed out and struck through). "
-                            "Click the arrow to show or hide a note type's fields."))
         self.field_panels: List[NTPanel] = []
         for ntid in sorted(self.states, key=lambda i: -self.counts[i]):
-            p = NTPanel(self.states[ntid], "fields", self.counts[ntid], self.samples[ntid])
+            p = NTPanel(self.states[ntid], self.counts[ntid], self.samples[ntid])
             self.field_panels.append(p)
-            lay.addWidget(p)
-        lay.addStretch()
-        return _scrolled(w)
-
-    def _build_question_page(self) -> QWidget:
-        w = QWidget()
-        lay = QVBoxLayout(w)
-        lay.addWidget(_hint("Tick the field(s) that make up the question; every other field you kept becomes the answer. "
-                            "Drag fields to reorder them. Fields ignored on the previous page are hidden. "
-                            "Cloze notes need no choice here."))
-        self.question_panels: List[NTPanel] = []
-        for ntid in sorted(self.states, key=lambda i: -self.counts[i]):
-            st = self.states[ntid]
-            if st.is_cloze:
-                continue
-            p = NTPanel(st, "question", self.counts[ntid], self.samples[ntid])
-            self.question_panels.append(p)
             lay.addWidget(p)
         lay.addStretch()
         return _scrolled(w)
@@ -894,46 +1346,46 @@ class ExportDialog(QDialog):
             (self.basic_merged if merged else self.basic_split).setChecked(True)
             v.addWidget(self.basic_merged)
             v.addWidget(self.basic_split)
-            wrow = QHBoxLayout()
-            self.wrap_cb = QCheckBox("Wrap the answer in:")
-            self.wrap_cb.setChecked(bool(self.conf["wrap_answer"]))
-            self.wrap_edit = QLineEdit()
-            self.wrap_edit.setPlaceholderText(self.conf["answer_wrapper"])
-            self.wrap_edit.setMaximumWidth(90)
-            self.wrap_edit.setToolTip("First character opens, last character closes (e.g. () or “”). "
-                                      "A single character is used on both sides. Leave blank for the default.")
-            wrow.addWidget(self.wrap_cb)
-            wrow.addWidget(self.wrap_edit)
-            wrow.addWidget(_hint("(merged mode only)"))
-            wrow.addStretch()
-            v.addLayout(wrow)
-            qconnect(self.basic_merged.toggled, self._sync_wrap_enabled)
-            self._sync_wrap_enabled()
             lay.addWidget(box)
 
-        box = QGroupBox("All notes")
+        box = QGroupBox("General")
         v = QVBoxLayout(box)
-        drow = QHBoxLayout()
-        drow.addWidget(QLabel("Field delimiter:"))
-        self.delim_edit = QLineEdit()
-        self.delim_edit.setPlaceholderText(_show_escaped(self.conf["field_delimiter"]))
-        self.delim_edit.setMaximumWidth(90)
-        self.delim_edit.setToolTip("Placed between the question and answer and between multiple answer fields. "
-                                   "Type \\t for a tab. Leave blank for the default.")
-        drow.addWidget(self.delim_edit)
-        drow.addStretch()
-        v.addLayout(drow)
         self.nobreak_cb = QCheckBox("Remove line breaks inside fields (keeps each note on one line)")
         self.nobreak_cb.setChecked(bool(self.conf["remove_line_breaks"]))
         v.addWidget(self.nobreak_cb)
         lay.addWidget(box)
+
+        ex = QGroupBox("Example output (first selected note of each note type)")
+        ev = QVBoxLayout(ex)
+        self.example_label = QLabel()
+        self.example_label.setWordWrap(True)
+        self.example_label.setTextFormat(Qt.TextFormat.RichText)
+        self.example_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        ev.addWidget(self.example_label)
+        lay.addWidget(ex)
+        for rb in [getattr(self, n) for n in ("cloze_merged", "basic_merged") if hasattr(self, n)] + [self.nobreak_cb]:
+            qconnect(rb.toggled, lambda _c: self._update_example())
         lay.addStretch()
         return _scrolled(w)
 
-    def _sync_wrap_enabled(self, *_):
-        on = self.basic_merged.isChecked()
-        self.wrap_cb.setEnabled(on)
-        self.wrap_edit.setEnabled(on)
+    def _update_example(self):
+        """Run the real export on the first note of each type and show the resulting paragraphs."""
+        try:
+            from . import core
+            settings = self._build_settings()
+            settings["tag_path"] = ["example"]
+            settings["heading_depth"] = 1
+            parts = []
+            for ntid in sorted(self.states, key=lambda i: -self.counts[i])[:4]:
+                note = dict(self.first_notes[ntid], tags=["example"])
+                blocks, _stats = core.build_document([note], settings)
+                paras = [b for b in blocks if b["type"] == "paragraph"][:6]
+                body = "".join(f"<p style='margin:2px 0 2px 12px; white-space:pre-wrap'>{_runs_html(b['runs'])}</p>"
+                               for b in paras)
+                parts.append(f"<b>{html.escape(self.states[ntid].name)}</b>{body}")
+            self.example_label.setText("<br>".join(parts))
+        except Exception:
+            self.example_label.setText("<i>(no example available)</i>")
 
     # -- tag handling
     def _pick_tag(self):
@@ -970,12 +1422,14 @@ class ExportDialog(QDialog):
     def _show_page(self):
         pid = self.order[self.pos]
         self.stack.setCurrentWidget(self.page_widgets[pid])
+        if pid == PAGE_FORMAT:
+            self._update_example()
         self.step_label.setText(f"Step {self.pos + 1} of {len(self.order)}: {PAGE_TITLES[pid]}")
         last = self.pos == len(self.order) - 1
         self.back_btn.setEnabled(self.pos > 0)
         self.next_btn.setVisible(not last)
         self.export_btn.setVisible(last)
-        for p in getattr(self, "field_panels", []) + getattr(self, "question_panels", []):
+        for p in getattr(self, "field_panels", []):
             p.refresh()
 
     def _go(self, delta: int):
@@ -987,7 +1441,6 @@ class ExportDialog(QDialog):
 
     # -- export
     def _build_settings(self) -> dict:
-        wrap = None
         mode_cloze = "merged"
         mode_basic = "merged"
         if self.has_cloze and self.cloze_split.isChecked():
@@ -995,11 +1448,7 @@ class ExportDialog(QDialog):
         if self.has_basic:
             if self.basic_split.isChecked():
                 mode_basic = "split"
-            if self.wrap_cb.isChecked():
-                text = _unescape(self.wrap_edit.text() or self.conf["answer_wrapper"])
-                if text:
-                    wrap = (text[0], text[-1])
-        delimiter = _unescape(self.delim_edit.text() or self.conf["field_delimiter"])
+        delimiter = _unescape(self.conf["field_delimiter"] or " — ")
         notetypes = {}
         for ntid, st in self.states.items():
             notetypes[ntid] = {
@@ -1008,7 +1457,7 @@ class ExportDialog(QDialog):
                 "fields": list(st.fields),
                 "cards": [dict(zip(("question", "answer"), st.split(c)),
                                ord=c.ord, name=c.name, export=c.export,
-                               ignored=sorted(c.ignored)) for c in st.cards],
+                               ignored=sorted(c.ignored), fmt=_resolve_fmt(c)) for c in st.cards],
             }
         return {
             "tag_path": _split_path(self.tag_edit.text()),
@@ -1018,24 +1467,31 @@ class ExportDialog(QDialog):
             "cloze_mode": mode_cloze,
             "basic_mode": mode_basic,
             "delimiter": delimiter,
-            "wrapper": wrap,  # (open, close) or None
             "remove_line_breaks": self.nobreak_cb.isChecked(),
+            "question_font": (self.conf.get("question_font") or "").strip(),
+            "answer_font": (self.conf.get("answer_font") or "").strip(),
             "notetypes": notetypes,
         }
 
     def _do_export(self):
-        path, _ = QFileDialog.getSaveFileName(self, "Save export", "anki_export.docx", "Word document (*.docx)")
+        last = get_config().get("last_export_dir") or ""
+        start = os.path.join(last if os.path.isdir(last) else os.path.expanduser("~"), "anki_export.docx")
+        path, _ = QFileDialog.getSaveFileName(self, "Save export", start, "Word document (*.docx)")
         if not path:
             return
         if not path.lower().endswith(".docx"):
             path += ".docx"
+        raw = _raw_config()
+        raw["last_export_dir"] = os.path.dirname(path)  # remembered across Anki restarts
+        mw.addonManager.writeConfig(mw.addonManager.addonFromModule(__name__), raw)
         try:
             from . import core, docx_writer
         except ImportError as e:
             showWarning(f"The export engine isn't installed yet (core.py / docx_writer.py): {e}")
             return
         try:
-            blocks, stats = core.build_document(self.notes, self._build_settings())
+            settings = self._build_settings()
+            blocks, stats = core.build_document(self.notes, settings)
             docx_writer.write_docx(path, blocks)
         except Exception:
             showWarning("Export failed:\n\n" + traceback.format_exc())

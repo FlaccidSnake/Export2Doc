@@ -3,9 +3,10 @@
     "card_ordering": "creation",
     "skip_other_section": false,
     "merged_default": true,
-    "field_delimiter": "—",
-    "wrap_answer": true,
-    "answer_wrapper": "“”",
+    "field_delimiter": " — ",
     "remove_line_breaks": false,
+    "question_font": "",
+    "answer_font": "",
+    "last_export_dir": "",
     "saved_notetypes": {}
 }

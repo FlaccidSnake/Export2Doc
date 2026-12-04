@@ -3,9 +3,10 @@
 build_document(notes, settings) -> (blocks, stats)
 
 blocks are dicts:
-    {"type": "heading",   "level": 1-9, "text": str}
+    {"type": "heading",   "level": 1-10, "text": str}   (level 1 = Title, level n = Heading n-1)
     {"type": "paragraph", "runs": [{"text": str, "b": True, "i": True, "u": True, "sup": True, "sub": True}, ...]}
-(a run only carries the formatting keys that are on; "\\n" in text is a line break, "\\t" a tab)
+(a run only carries the formatting keys that are on, plus optional "size" (pt), "color" and "highlight" (RRGGBB), "font" (name);
+"\\n" in text is a line break, "\\t" a tab). Run keys: b i u strike sup sub size color.
 """
 import re
 from html.parser import HTMLParser
@@ -70,8 +71,10 @@ class _Conv(HTMLParser):
             flags.add("b")
         elif tag in ("i", "em"):
             flags.add("i")
-        elif tag == "u":
+        elif tag in ("u", "ins"):
             flags.add("u")
+        elif tag in ("s", "strike", "del"):
+            flags.add("strike")
         elif tag == "sup":
             flags.add("sup")
         elif tag == "sub":
@@ -84,6 +87,8 @@ class _Conv(HTMLParser):
                 flags.add("i")
             if re.search(r"text-decoration[^;]*underline", style):
                 flags.add("u")
+            if re.search(r"text-decoration[^;]*line-through", style):
+                flags.add("strike")
             if re.search(r"vertical-align:\s*super", style):
                 flags.add("sup")
             if re.search(r"vertical-align:\s*sub", style):
@@ -148,15 +153,56 @@ def _lit(text: str) -> List[Run]:
     return [(text, NOFLAGS)] if text else []
 
 
-def _join(parts: List[List[Run]], delim: str) -> List[Run]:
+def _fmt_flags(fm: dict) -> frozenset:
+    """Formatting flags a field's settings add to its text, wrappers and delimiter."""
+    flags = {k for k in ("b", "i", "u", "strike") if fm.get(k)}
+    if fm.get("size"):
+        flags.add(f"size:{int(fm['size'])}")
+    if fm.get("color"):
+        flags.add("color:" + str(fm["color"]).lstrip("#").upper())
+    if fm.get("hl"):
+        flags.add("hl:" + str(fm["hl"]).lstrip("#").upper())
+    return frozenset(flags)
+
+
+def _styled(runs: List[Run], fm: dict) -> List[Run]:
+    """Apply a field's wrapper and formatting to all its runs."""
+    if not runs or not fm:
+        return runs
+    if fm.get("wrap"):
+        runs = [(fm["wrap"][0], NOFLAGS)] + runs + [(fm["wrap"][1], NOFLAGS)]
+    extra = _fmt_flags(fm)
+    return [(t, f | extra) for t, f in runs]
+
+
+def _with_font(runs: List[Run], name: str) -> List[Run]:
+    """Give every run the question or answer font from the config (no-op if none is set)."""
+    if not name:
+        return runs
+    extra = frozenset({f"font:{name}"})
+    return [(t, f | extra) for t, f in runs]
+
+
+def _part(note: dict, name: str, card: dict, rb: bool, default_delim: str):
+    """(runs, delimiter placed after this field, formatting flags of the field)."""
+    fm = card.get("fmt", {}).get(name, {})
+    runs = _styled(html_to_runs(note["fields"].get(name, ""), rb), fm)
+    return runs, (fm.get("delim") or default_delim), _fmt_flags(fm)
+
+
+def _join(parts) -> Tuple[List[Run], Optional[str], frozenset]:
+    """Join non-empty parts; each delimiter carries the formatting of the field it follows.
+    Returns (runs, last delimiter used, that field's flags)."""
     out: List[Run] = []
-    for p in parts:
-        if not _plain(p).strip():
+    last, last_flags = None, NOFLAGS
+    for runs, delim, flags in parts:
+        if not _plain(runs).strip():
             continue
-        if out:
-            out += _lit(delim)
-        out += p
-    return out
+        if out and last:
+            out.append((last, last_flags))
+        out += runs
+        last, last_flags = delim, flags
+    return out, last, last_flags
 
 
 # --- cloze ---
@@ -271,18 +317,14 @@ def _apply_pieces(runs: List[Run], pieces: list) -> List[Run]:
 
 # --- per-note paragraphs ---
 
-def _field_runs(note: dict, name: str, rb: bool) -> List[Run]:
-    return html_to_runs(note["fields"].get(name, ""), rb)
-
-
 def _cloze_paragraphs(note, card, s, stats) -> List[List[Run]]:
-    rb, delim = s["remove_line_breaks"], s["delimiter"]
-    main = _field_runs(note, card["question"][0], rb)
+    rb, dd = s["remove_line_breaks"], s["delimiter"]
+    main, md, mf = _part(note, card["question"][0], card, rb, dd)
     if not _plain(main).strip():
         stats["placeholders"] += 1
-        main = _lit("QUESTION")
-    extras = _join([_field_runs(note, f, rb) for f in card["answer"]], delim)
-    answer = main + (_lit(delim) + extras if extras else [])
+        main, md, mf = _lit("QUESTION"), dd, NOFLAGS
+    extras, _d, _f = _join([_part(note, f, card, rb, dd) for f in card["answer"]])
+    answer = _with_font(main + ([(md, mf)] + extras if extras and md else extras), s.get("answer_font", ""))
     text = _plain(main)
     tree = find_clozes(text)
     nums = cloze_numbers(tree)
@@ -290,26 +332,25 @@ def _cloze_paragraphs(note, card, s, stats) -> List[List[Run]]:
         return [answer]
     paras: List[List[Run]] = []
     for n in nums:
-        paras.append(_apply_pieces(main, question_pieces(text, tree, n)))
+        paras.append(_with_font(_apply_pieces(main, question_pieces(text, tree, n)), s.get("question_font", "")))
         paras.append(answer)
     return paras
 
 
 def _basic_paragraphs(note, card, s, stats) -> List[List[Run]]:
-    rb, delim = s["remove_line_breaks"], s["delimiter"]
-    q = _join([_field_runs(note, f, rb) for f in card["question"]], delim)
-    a = _join([_field_runs(note, f, rb) for f in card["answer"]], delim)
+    rb, dd = s["remove_line_breaks"], s["delimiter"]
+    q, qd, qf = _join([_part(note, f, card, rb, dd) for f in card["question"]])
+    a, _d, _f = _join([_part(note, f, card, rb, dd) for f in card["answer"]])
     if not q:
         stats["placeholders"] += 1
-        q = _lit("QUESTION")
+        q, qd, qf = _lit("QUESTION"), dd, NOFLAGS
     if not a:
         stats["placeholders"] += 1
         a = _lit("ANSWER")
+    qfont, afont = s.get("question_font", ""), s.get("answer_font", "")
     if s["basic_mode"] == "split":
-        return [q, a]
-    if s.get("wrapper"):
-        a = _lit(s["wrapper"][0]) + a + _lit(s["wrapper"][1])
-    return [q + _lit(delim) + a]
+        return [_with_font(q, qfont), _with_font(a, afont)]
+    return [_with_font(q + ([(qd, qf)] if qd else []), qfont) + _with_font(a, afont)]
 
 
 def _natural(s: str) -> list:
@@ -327,7 +368,16 @@ def _to_dicts(runs: List[Run]) -> List[dict]:
             out.append({"text": t, "_f": f})
     for r in out:
         for flag in r.pop("_f"):
-            r[flag] = True
+            if flag.startswith("size:"):
+                r["size"] = int(flag[5:])
+            elif flag.startswith("color:"):
+                r["color"] = flag[6:]
+            elif flag.startswith("hl:"):
+                r["highlight"] = flag[3:]
+            elif flag.startswith("font:"):
+                r["font"] = flag[5:]
+            else:
+                r[flag] = True
     return out
 
 
@@ -336,7 +386,7 @@ def _to_dicts(runs: List[Run]) -> List[dict]:
 def build_document(notes: List[dict], settings: dict) -> Tuple[List[dict], dict]:
     segs: List[str] = settings["tag_path"]
     n = len(segs)
-    depth = max(1, min(9, int(settings["heading_depth"])))
+    depth = max(1, min(10, int(settings["heading_depth"])))
     alpha = settings.get("ordering") == "alpha"
     stats = {"notes_exported": 0, "unmatched_skipped": 0, "other_count": 0,
              "placeholders": 0, "paragraphs": 0}

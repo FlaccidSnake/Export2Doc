@@ -7,19 +7,24 @@ My study workflow has developed into creating a central document with all the ma
 
 ## Use
 
-1. Select notes in the browser, right-click, choose **Export selected to .docx…**
-2. Pick a tag hierarchy, heading depth and ordering.
-3. Choose fields to ignore, then which fields form the question (drag to reorder).
-4. Choose merged or split output, the field delimiter and answer wrapper, then export.
+1. Select notes in the browser, right-click, choose Export selected to .docx…
+2. Pick a tag hierarchy, heading depth and ordering. The top heading level uses Word's Title style, then Heading 1-9 (up to 10 levels).
+3. In the field table, skip fields (✕), tick the question fields (Q), drag to reorder, and optionally set a wrapper, delimiter and formatting per field.
+4. Choose merged or split output and whether to remove line breaks, then export. (The default delimiter is in the add-on config.)
 
 Defaults and saved note type settings are in Tools > Add-ons > Config.
 
 ## Notes
 
+- Headings are Cambria bold and body text is Calibri 10. A custom question and answer font can be set in the add-on config.
 - Image Occlusion notes are not supported and are excluded.
-- Images are written as `(filename.ext)`; audio is removed.
+- Images are written as (filename.ext); audio is removed.
 - To re-import, use the Mass Add add-on and paste the paragraphs (merged mode works best).
 
 ## Changelog
 ### V1.0.0
 - Initial release
+### v1.1.0
+- UI is more intuitive and efficient
+- Added output font choices
+- Improved field formatting options
