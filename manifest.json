@@ -3,7 +3,7 @@
     "package": "docx_export",
     "author": "FlaccidSnake",
     "homepage": "https://github.com/FlaccidSnake/Export2Doc/issues",
-    "version": "2.2.0",
-    "description": "Tool for creating multiple cards from raw text. Each line of the text will be converted into a card.",
+    "version": "1.2.0",
+    "description": "Tool for exporting notes to .docx format.",
     "min_point_version": 45
 }
