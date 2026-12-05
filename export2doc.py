@@ -1126,8 +1126,9 @@ class NTPanel(QWidget):
     def _update_preview(self):
         card = self.s.shown_card()
         front, back = self.s.split(card)
+        front_html = self._group_html(card, front)
         self.prev_q.setText(f"<b style='color:#4a9eff'>FRONT</b>&nbsp;&nbsp;"
-                            + (self._group_html(card, front) or "<i>FRONT</i>"))
+                            + (front_html or "<i>FRONT</i>"))
         self.prev_a.setText(f"<b style='color:#2ea043'>BACK</b>&nbsp;&nbsp;&nbsp;&nbsp;"
                             + (self._group_html(card, back) or "<i>BACK</i>"))
 
@@ -1293,9 +1294,6 @@ class FormatGroup(QGroupBox):
             qconnect(self.delim_edit.textEdited, lambda _t: self._on_bank())
         qconnect(self.merged_rb.toggled, lambda _c: self._on_mode())
         self._sync()
-
-    def set_mode(self, mode: str):
-        (self.split_rb if mode == "split" else self.merged_rb).setChecked(True)
 
     def _on_mode(self):
         self.s.mode = "split" if self.split_rb.isChecked() else "merged"
@@ -1528,15 +1526,6 @@ class ExportDialog(QDialog):
         w = QWidget()
         lay = QVBoxLayout(w)
         self.format_groups = []
-        if len(self.states) > 1:
-            quick = QHBoxLayout()
-            quick.addWidget(QLabel("Set all note types:"))
-            for label, mode in (("Merged", "merged"), ("Split", "split")):
-                b = QPushButton(label)
-                qconnect(b.clicked, lambda _c=False, m=mode: [g.set_mode(m) for g in self.format_groups])
-                quick.addWidget(b)
-            quick.addStretch()
-            lay.addLayout(quick)
         for ntid in sorted(self.states, key=lambda i: -self.counts[i]):
             g = FormatGroup(self.states[ntid], self.conf, self._bank_stats(ntid))
             qconnect(g.changed, self._update_example)
