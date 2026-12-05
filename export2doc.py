@@ -692,6 +692,21 @@ class RowsContainer(QWidget):
         self.dropped.emit(name, idx)
 
 
+DEFAULT_BODY_SIZE = 10  # pt, the body text size written into the document
+
+
+class SizeSpin(QSpinBox):
+    """Font size box where 0 means "Default". Stepping either way from Default starts at the default size
+    (not at 1), so it doesn't look as if the default size were 0."""
+
+    def stepBy(self, steps: int):
+        if self.value() == self.minimum():
+            first = DEFAULT_BODY_SIZE + (steps - 1 if steps > 0 else steps + 1)
+            self.setValue(max(1, min(first, self.maximum())))
+        else:
+            super().stepBy(steps)
+
+
 class FormatDialog(QDialog):
     """Font size, text colour, highlight colour, bold, italic, underline and strikethrough for one field."""
 
@@ -704,7 +719,7 @@ class FormatDialog(QDialog):
         self.vals = {"color": cur.get("color"), "hl": cur.get("hl")}
         self.btns = {}
         lay = QFormLayout(self)
-        self.size = QSpinBox()
+        self.size = SizeSpin()
         self.size.setRange(0, 72)
         self.size.setSpecialValueText("Default")
         self.size.setSuffix(" pt")
